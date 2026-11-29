@@ -25,13 +25,28 @@ FAKE = textwrap.dedent(f"""\
     import json, os, sys, uuid
     name = os.path.basename(sys.argv[0])
     argv = sys.argv[1:]
+    auth = os.environ.get("FAKE_AUTH_" + name.upper(), "plan")
+    if argv[:1] == ["--version"]:
+        print(name + " 9.9.9"); sys.exit(0)
+    if name == "claude" and argv[:2] == ["auth", "status"]:  # sign-in status: not logged as a model call
+        print(json.dumps({{"loggedIn": auth != "out", "authMethod": "apiKey" if auth == "api" else "oauth_token"}})); sys.exit(0)
+    if name == "codex" and argv[:2] == ["login", "status"]:
+        print({{"plan": "Logged in using ChatGPT", "api": "Logged in using an API key", "out": "Not logged in"}}[auth]); sys.exit(0)
+    if name == "grok" and argv[:1] == ["models"]:
+        print({{"plan": "You are logged in with grok.com.", "api": "Using API key from XAI_API_KEY", "out": "You are not authenticated."}}[auth])
+        sys.exit(0)
     stdin = "" if sys.stdin.isatty() else sys.stdin.read()
     if "--prompt-file" in argv:
         stdin = open(argv[argv.index("--prompt-file") + 1]).read()
-    env = {{k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY")}}
+    env = {{k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "ANTHROPIC_BASE_URL",
+                                         "CLAUDE_CODE_USE_BEDROCK", "OPENAI_BASE_URL", "XAI_BASE_URL")}}
     with open(os.environ["FAKE_LOG"], "a") as f:
         f.write(json.dumps({{"name": name, "argv": argv, "stdin": stdin, "cwd": os.getcwd(), "env": env}}) + "\\n")
     lose = os.environ.get("FAKE_LOSE")
+    if os.environ.get("FAKE_FAIL") and name == "claude":
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-fail", "model": "claude-opus-5-5"}}))
+        print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_delta", "delta": {{"type": "text_delta", "text": "half"}}}}}}), flush=True)
+        sys.stderr.write("connection reset by peer"); sys.exit(1)
     if name == "claude":
         resume = argv[argv.index("--resume") + 1] if "--resume" in argv else None
         if resume and lose:
@@ -75,7 +90,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_LOG", str(log))
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
     for k, v in (("ANTHROPIC_API_KEY", "sk-ant-should-not-leak-0000"), ("OPENAI_API_KEY", "sk-should-not-leak-0000"),
-                 ("XAI_API_KEY", "xai-should-not-leak-00000000")):
+                 ("XAI_API_KEY", "xai-should-not-leak-00000000"), ("ANTHROPIC_BASE_URL", "https://elsewhere.example"),
+                 ("CLAUDE_CODE_USE_BEDROCK", "1"), ("OPENAI_BASE_URL", "https://elsewhere.example"),
+                 ("XAI_BASE_URL", "https://elsewhere.example")):
         monkeypatch.setenv(k, v)
     config = load_config(home=tmp_path)
     config.providers = {k: v for k, v in config.providers.items() if k in ("claude", "openai", "grok")}
@@ -128,7 +145,12 @@ def test_prompt_handling_and_hardening(env):
     x = calls("codex")[0]
     assert x["stdin"] == DANGEROUS and x["argv"][-1] == "-"
     assert x["argv"][0] == "--search" and x["argv"][1] == "exec"  # global flag must precede `exec`
-    assert x["argv"][x["argv"].index("-s") + 1] == "read-only" and x["argv"][x["argv"].index("-C") + 1] == str(home / "workspaces" / "openai")
+    # file lock instead of `-s read-only` (which lets the agent read any file, and overrides the lock if both are set)
+    assert "-s" not in x["argv"] and 'default_permissions="cockpit"' in x["argv"]
+    lock = next(a for a in x["argv"] if a.startswith("permissions.cockpit.filesystem="))
+    assert '":minimal"="read"' in lock and '":workspace_roots"="read"' in lock and "write" not in lock
+    assert all(f in x["argv"] for f in ("browser_use", "computer_use", "apps", "plugins"))  # agent extras switched off
+    assert x["argv"][x["argv"].index("-C") + 1] == str(home / "workspaces" / "openai")
     assert "-m" not in x["argv"]  # model "default": Codex picks (and reports) its own default
     assert f"developer_instructions={json.dumps(DEFAULT_CHAT_STYLE)}" in x["argv"]
     g = calls("grok")[0]
@@ -206,3 +228,82 @@ def test_judges_never_search_the_web(env):
     judge_c, judge_x = calls("claude")[-1], calls("codex")[-1]
     assert judge_c["argv"][judge_c["argv"].index("--tools") + 1] == ""
     assert "--search" not in judge_x["argv"]
+
+
+def test_redirect_and_billing_settings_never_reach_the_cli(env):
+    engine, ctx, calls, home = env
+    asyncio.run(engine.send(ctx, "hi", fresh=True))
+    for c in calls():
+        assert all(v is None for v in c["env"].values()), (c["name"], c["env"])
+
+
+def test_run_is_blocked_unless_signed_in_with_the_plan(env, monkeypatch):
+    engine, ctx, calls, home = env
+    monkeypatch.setenv("FAKE_AUTH_CODEX", "api")
+    monkeypatch.setenv("FAKE_AUTH_GROK", "out")
+    res = asyncio.run(engine.send(ctx, "hi", fresh=True))
+    by = {r.provider: r for r in res.runs}
+    assert by["claude"].status == RunStatus.COMPLETE
+    assert by["openai"].status == RunStatus.NEEDS_REAUTH and "would bill the API" in by["openai"].error_message
+    assert by["grok"].status == RunStatus.NEEDS_REAUTH and "not signed in" in by["grok"].error_message
+    assert not calls("codex") and not calls("grok")  # never started: nothing billed
+    # judges are held to the same rule
+    from cockpit.domain import AnalysisKind, CockpitError
+    monkeypatch.setenv("FAKE_AUTH_CODEX", "plan")
+    monkeypatch.setenv("FAKE_AUTH_GROK", "plan")
+    asyncio.run(engine.send(ctx, "again", fresh=True))
+    monkeypatch.setenv("FAKE_AUTH_CODEX", "api")
+    engine._billing_ok.clear()
+    with pytest.raises(CockpitError, match="would bill the API"):
+        asyncio.run(engine.analyze(engine.refresh(ctx), AnalysisKind.ADJUDICATE, judge="openai"))
+
+
+def test_confirmed_sign_in_is_trusted_for_a_while_then_rechecked(env, monkeypatch):
+    engine, ctx, calls, home = env
+    asyncio.run(engine.send(ctx, "one", fresh=True))
+    monkeypatch.setenv("FAKE_AUTH_CODEX", "api")  # changes after the first check
+    res = asyncio.run(engine.send(ctx, "two", fresh=True))
+    assert {r.provider: r.status for r in res.runs}["openai"] == RunStatus.COMPLETE  # still within the trust window
+    engine._billing_ok = {k: 0.0 for k in engine._billing_ok}  # window over
+    res = asyncio.run(engine.send(ctx, "three", fresh=True))
+    assert {r.provider: r.status for r in res.runs}["openai"] == RunStatus.NEEDS_REAUTH
+
+
+def test_failed_run_stops_resuming_the_vendor_session(env, monkeypatch):
+    engine, ctx, calls, _ = env
+    only = Selection(only=["claude"])
+    asyncio.run(engine.send(ctx, "first", fresh=True, selection=only))
+    assert engine.store.get_head(ctx.branch.id, "claude").native_session_id
+    monkeypatch.setenv("FAKE_FAIL", "1")  # the CLI dies mid-answer: its own session may now hold a half turn
+    res = asyncio.run(engine.send(ctx, "second", fresh=False, selection=only))
+    assert next(r for r in res.runs if r.provider == "claude").status != RunStatus.COMPLETE
+    head = engine.store.get_head(ctx.branch.id, "claude")
+    assert head.native_session_id is None and head.native_head_id is None
+    monkeypatch.delenv("FAKE_FAIL")
+    res = asyncio.run(engine.retry(ctx, ["claude"]) if hasattr(engine, "retry") else engine.rerun(ctx, ["claude"]))
+    replay = calls("claude")[-1]
+    assert "--resume" not in replay["argv"]  # fresh session, rebuilt from Cockpit's record
+    assert replay["stdin"].count("second") == 1 and "first" in replay["stdin"]  # no duplicated prompt
+    assert next(r for r in res.runs if r.provider == "claude").status == RunStatus.COMPLETE
+
+
+def test_gemini_generic_cli_gets_the_same_visible_instruction(tmp_path, monkeypatch):
+    from cockpit.config import DEFAULT_CHAT_STYLE
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    agy = bindir / "agy"
+    agy.write_text(f"#!{sys.executable}\nimport sys, json\nopen({str(tmp_path / 'agy.json')!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                   "print('Gemini answer')\n")
+    agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    config = load_config(home=tmp_path)
+    config.providers = {"gemini": config.providers["gemini"]}
+    config.providers["gemini"].enabled_by_default = True
+    config.providers["gemini"].billing_check = False  # unverified preset: no readable sign-in status
+    engine = Cockpit(config, Store(tmp_path / "db.sqlite"))
+    res = asyncio.run(engine.send(engine.ctx("p", "c"), "What is 2+2?", fresh=True))
+    assert res.runs[0].status == RunStatus.COMPLETE, res.runs[0].error_message
+    prompt = json.loads((tmp_path / "agy.json").read_text())[1]
+    assert prompt.startswith("[Instructions from Cockpit, sent the same to every AI]")
+    assert DEFAULT_CHAT_STYLE in prompt and prompt.endswith("\n\nWhat is 2+2?")

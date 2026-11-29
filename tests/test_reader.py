@@ -56,7 +56,8 @@ def test_markdown_is_rendered_and_made_safe():
     out = render_markdown(RICH)
     assert "<table>" in out and "<th>Route</th>" in out and "<ol>" in out and "<h1>Paying suppliers</h1>" in out
     assert '<a href="https://www.bcb.gob.bo/" target="_blank" rel="noopener noreferrer">' in out
-    assert '<img src="https://example.com/c.png" alt="chart"' in out
+    assert '<img src="https://example.com/c.png"' not in out  # web images are never fetched by themselves
+    assert '<button type="button" data-img="https://example.com/c.png" data-alt="chart">Load image: chart</button>' in out
     assert "<script>" not in out and "&lt;script&gt;alert" in out  # shown as text, never run
     tags = "".join(re.findall(r"<[^>]+>", out))
     assert "javascript:" not in tags and "file:" not in tags  # blocked links and local files stay plain text
@@ -77,7 +78,12 @@ def test_standalone_pieces_become_sandboxed_artifacts(tmp_path):
     names = sorted(p.name for p in (tmp_path / "artifacts").iterdir())
     assert names == ["round1-claude-1.html", "round1-claude-2.html", "round1-claude-3.mmd", "round1-claude-4.svg"]
     page = (tmp_path / "artifacts" / "round1-claude-1.html").read_text()
-    assert "Content-Security-Policy" in page and "connect-src &#x27;none&#x27;" in page  # the page can't call out
+    assert "connect-src &#x27;none&#x27;" in page and "unsafe-eval" not in page  # the page can't call out or eval
+    assert "img-src data: blob:" in page  # no images from the web
+    # the policy comes before anything the AI wrote, so it holds even if the file is opened on its own
+    assert page.index("Content-Security-Policy") < page.index("<title>Fee calculator") < page.index("document.title")
+    svg = (tmp_path / "artifacts" / "round1-claude-4.svg").read_text()
+    assert "<script" not in svg and "alert" not in svg and "<circle" in svg and "<title>Logo</title>" in svg
     diagram = (tmp_path / "artifacts" / "round1-claude-2.html").read_text()
     assert "Importer \\u0026 co" in diagram and "mermaid.min.js" in diagram and 'integrity="sha384-' in diagram
     assert all(oct(p.stat().st_mode & 0o777) == "0o600" for p in (tmp_path / "artifacts").iterdir())
@@ -138,3 +144,28 @@ def test_terminal_shows_a_short_recap_when_the_reader_page_is_open(tmp_path, mon
     capsys.readouterr()
     cli.show_result(app, app.ctx(), rr)
     assert "answering:" in capsys.readouterr().out  # /reader off: full answers back in the terminal
+
+
+def test_lockdown_is_first_even_with_header_tags_and_no_head():
+    from cockpit.reader import sandbox_page
+
+    page = sandbox_page('<header id="h">top</header><script>steal()</script>')
+    assert page.startswith("<!doctype html>\n<meta charset")
+    assert page.index("Content-Security-Policy") < page.index("<header") < page.index("steal()")
+    page = sandbox_page("<!DOCTYPE html><html><head><title>T</title></head><body>x</body></html>")
+    assert page.startswith("<!DOCTYPE html>") and page.index("Content-Security-Policy") < page.index("<html>")
+    assert page.count("cockpitArtifactHeight") == 1 and page.index("cockpitArtifactHeight") < page.index("</body>")
+
+
+def test_unsafe_drawings_are_cleaned_or_shown_as_code(tmp_path):
+    from cockpit.reader import clean_svg
+
+    dirty = ('<svg xmlns="http://www.w3.org/2000/svg" onload="a()"><script>b()</script><a href="javascript:c()">'
+             '<circle r="4" onclick="d()"/></a><foreignObject><p>x</p></foreignObject><image href="https://evil.example/x.png"/>'
+             '<style>@import url(https://evil.example/s.css); circle{fill:url(https://evil.example/f)}</style></svg>')
+    clean = clean_svg(dirty)
+    assert clean and "<circle" in clean
+    for bad in ("onload", "onclick", "<script", "javascript:", "foreignObject", "evil.example"):
+        assert bad not in clean
+    assert clean_svg('<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"/>') is None
+    assert clean_svg("<div>not svg</div>") is None

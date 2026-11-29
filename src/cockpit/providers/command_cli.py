@@ -37,7 +37,7 @@ from .base import (
     Usage,
     validate_model_name,
 )
-from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, which
+from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, with_instruction, which
 
 TEXT_KEYS = ("result", "response", "text", "content", "output", "answer", "message")
 SESSION_KEYS = ("sessionId", "session_id", "thread_id", "threadId", "conversation_id", "conversationId")
@@ -144,6 +144,8 @@ class CommandCLIAdapter(ProviderAdapter):
             raise ProviderError(ErrorKind.NOT_INSTALLED, f"{self.provider_id}: `{self.config.command[0]}` not found")
         resume = request.native_session_id if self.config.resume_args else None
         prompt = request.messages[-1].content if resume else render_replay(request.messages)
+        if not resume:  # a resumed session already got the instruction in its first turn
+            prompt = with_instruction(request.system_prompt, prompt)
         argv = self.build_argv(binary, request, prompt, resume)
         stdin_text = prompt if self.config.prompt_via == "stdin" else None
         res = CLIResult()
@@ -151,7 +153,7 @@ class CommandCLIAdapter(ProviderAdapter):
         buf: list[str] = []
         saw_text = False
         async for chunk in run_cli(self.provider_id, argv, stdin_text=stdin_text, cwd=self.workdir,
-                                   env=clean_env(self.config.strip_env), idle_timeout=self.config.idle_timeout,
+                                   env=clean_env(self.config.strip_env, self.config.keep_env), idle_timeout=self.config.idle_timeout,
                                    result=res, read_chunks=(fmt == "plain")):
             if fmt == "plain":
                 saw_text = True

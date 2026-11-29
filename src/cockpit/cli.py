@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -107,9 +108,36 @@ def saved_root(app: App) -> Path | None:
     folder = app.config.autosave_dir
     if not folder:
         return None
-    if app.config.demo and not app.autosave_root:
-        return app.config.home / "saved"  # demo chats never go into your Documents
-    return Path(app.autosave_root or folder).expanduser()
+    if app.autosave_root:
+        return Path(app.autosave_root)
+    if folder == "default" or app.config.demo:
+        return app.config.home / "saved"  # private, next to the database; demo chats stay with the demo data
+    return Path(folder).expanduser()
+
+
+def move_old_saved_copies(app: App) -> Path | None:
+    """v0.4-v0.5 saved readable copies in ~/Documents/LLM Cockpit (which may sync to iCloud). Move them once
+    into the private folder, so everything is in one place. Returns the new folder if anything moved."""
+    from .config import OLD_DOCUMENTS_DIR
+
+    if app.config.autosave_dir != "default" or app.config.demo or app.store.get_meta("saved_moved"):
+        return None
+    old, new = Path(OLD_DOCUMENTS_DIR).expanduser(), app.config.home / "saved"
+    moved = False
+    if old.is_dir():
+        new.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for item in old.iterdir():
+            target = new / item.name
+            if target.exists():
+                continue  # never overwrite; it stays in Documents
+            shutil.move(str(item), str(target))
+            moved = True
+        try:
+            old.rmdir()  # only if now empty
+        except OSError:
+            pass
+    app.store.set_meta("saved_moved", "1")
+    return new if moved else None
 
 
 def open_page(path: Path) -> bool:
@@ -740,6 +768,41 @@ def clean_screen(app: App, ctx: Ctx, rnd: Any, analysis: Any) -> None:
     r.out(NEXT_MENU)
 
 
+def auto_compare(app: App) -> bool:
+    return app.store.get_meta("auto_compare") != "off"
+
+
+def collect_judgment(app: App, ctx: Ctx, analysis: Any) -> Any:
+    """A copy-and-paste judge (Perplexity): wait for the reply you copied, then check and store it."""
+    from .providers.manual import ManualIO
+
+    r = app.renderer
+    name = r.name(analysis.judge_provider)
+    r.out(f"✋ {name} is judging: the blind comparison request is on your clipboard and {name} is open in your browser.")
+    r.out("   Paste it there, wait for the reply, copy the WHOLE reply, then come back here.", "dim")
+    while True:
+        try:
+            typed = read_block(f"Press Enter once you've copied {name}'s reply (or s to skip): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if typed.lower() in ("s", "skip"):
+            r.out(f"skipped; paste it later with `cockpit judgment {analysis.id}`", "dim")
+            return None
+        text = typed if len(typed) > 40 else ManualIO().paste()
+        if not text:
+            r.out(f"nothing on the clipboard - use `cockpit judgment {analysis.id} --file reply.md`", "yellow")
+            return None
+        try:
+            done = app.engine.submit_judgment(app.engine.refresh(ctx), analysis.id, text)
+        except CockpitError as e:
+            r.out(str(e), "yellow")
+            continue
+        if not done.result:
+            r.out(f"{name}'s reply wasn't in the expected format; it is saved (comparison #{done.id}) but can't be "
+                  "shown as a comparison. Try another judge with j.", "yellow")
+        return done
+
+
 def next_step(app: App) -> None:
     """After a round: compare the answers, then YOU decide what each AI gets next. Nothing is sent
     until you type your message and confirm, so rounds never run on by themselves."""
@@ -753,14 +816,22 @@ def next_step(app: App) -> None:
         if len(app.engine.completed_runs(rnd)) < 2:
             r.out("(Fewer than 2 answers this round, so there's nothing to compare. Type your next question below.)", "dim")
             return
-        done_before = [a for a in app.store.analyses_for_round(rnd.id) if a.result and a.kind != "synthesis"]
+        done_before = [a for a in app.store.analyses_for_round(rnd.id)
+                       if a.result and a.kind != "synthesis" and a.status != "superseded"]
         analysis = done_before[-1] if done_before else None
-        if analysis is None:
-            r.out(f"Comparing the answers (judge: {r.name(app.config.judge)}, blind - Ctrl-C to skip)...", "dim")
+        force = getattr(app, "_force_compare", False)
+        app._force_compare = False  # type: ignore[attr-defined]
+        if analysis is None and (auto_compare(app) or force):
+            judge = app.engine.judge_for(ctx)
+            r.out(f"Comparing the answers (judge: {r.name(judge)}, blind - Ctrl-C to skip; /judge to change)...", "dim")
             try:
                 analysis = run_live(app, lambda sink: app.engine.analyze(ctx, AnalysisKind.ADJUDICATE, round_seq=rnd.seq,
                                                                          sink=sink))
-                if reading(app) and app.reader_shown and analysis.result:
+                if analysis.status == "waiting":
+                    analysis = collect_judgment(app, ctx, analysis)
+                if analysis is None:
+                    pass
+                elif reading(app) and app.reader_shown and analysis.result:
                     r.out(f"Comparison: {_gist(str(analysis.result.get('summary', '')), 200) or 'done'}", "cyan")
                     r.out("The full comparison is the 'At a glance' box on the reader page.", "dim")
                 else:
@@ -773,6 +844,8 @@ def next_step(app: App) -> None:
             autosave(app, ctx, quiet=True)
             if analysis is not None and not analysis.result:
                 analysis = None
+        if not getattr(app, "_menu_shown_for", None) == rnd.id:
+            app._menu_shown_for = rnd.id  # type: ignore[attr-defined]
             try:
                 where = "in your browser" if reading(app) and app.reader_shown else "above"
                 if read_block(f"\nRead the answers {where}. Press Enter for a clean screen to type your next message "
@@ -782,10 +855,28 @@ def next_step(app: App) -> None:
                 return
         clean_screen(app, ctx, rnd, analysis)
         lanes = [t.provider for t in app.engine.plan_targets(ctx.chat, Selection()) if t.included]
+        judge = app.engine.judge_for(ctx)
+        r.out(f"Judge: {r.name(judge)} · j = compare again with a different judge"
+              + ("" if auto_compare(app) else " · (automatic comparison is off: /compare on)"), "dim")
         try:
-            choice = read_block("choose 1, 2, 3, 4 or x: ").strip().lower() or "2"
+            choice = read_block("choose 1, 2, 3, 4, j or x: ").strip().lower() or "2"
         except (EOFError, KeyboardInterrupt):
             return
+        if choice.startswith("j"):
+            names = ", ".join(r.name(p) for p in app.config.provider_ids)
+            pick = read_block(f"Which AI should judge this round? ({names}): ").strip()
+            if pick:
+                try:
+                    app.engine.set_judge(ctx, pick)
+                except CockpitError as e:
+                    r.out(str(e), "yellow")
+                    continue
+                for old in app.store.analyses_for_round(rnd.id):  # compare again with the new judge
+                    if old.kind != "synthesis" and old.status != "superseded":
+                        app.store.update_analysis(old.id, raw_output=old.raw_output, result=old.result, status="superseded")
+                app._menu_shown_for = None  # type: ignore[attr-defined]
+                app._force_compare = True  # type: ignore[attr-defined]
+            continue
         if choice.startswith(("x", "q", "/")):
             r.out("OK - type a fresh question below (or /help).", "dim")
             return
@@ -885,6 +976,86 @@ def cmd_read(app: App, args: argparse.Namespace) -> int:
     else:
         print(f"Reader page: {page}" + ("" if opened else "   (open this file in your browser)"))
     return 0
+
+
+def cmd_backup(app: App, args: argparse.Namespace) -> int:
+    from .backup import copy_out, list_snapshots, snapshot
+
+    if args.action == "list":
+        snaps = list_snapshots(app.config.db_path)
+        rows = [[s.created.strftime("%Y-%m-%d %H:%M UTC"), s.kind, f"{s.size / 1024:.0f} KB", str(s.path)] for s in snaps]
+        app.renderer.print_table("Backups (newest last)", ["when", "kind", "size", "file"], rows)
+        return 0
+    snap = snapshot(app.store.db, app.config.db_path, "manual")
+    extra = copy_out(snap, app.config.backup_copy_to, app.config.backup_keep)
+    print(f"Backed up and checked: {snap.path}" + (f"\nAlso copied to: {extra}" if extra else ""))
+    return 0
+
+
+def cmd_restore(app: App, args: argparse.Namespace) -> int:
+    from .backup import restore
+
+    if not args.yes and not confirm(f"Replace ALL current Cockpit history with {Path(args.file).name}? "
+                                    "(a safety backup of the current state is made first)"):
+        print("nothing changed")
+        return 1
+    safety = restore(Path(args.file), app.store.db, app.config.db_path)
+    print(f"Restored from {args.file}. The previous state was saved as {safety.path}")
+    return 0
+
+
+def cmd_search(app: App, args: argparse.Namespace) -> int:
+    query = " ".join(args.words)
+    chat_id = app.ctx(create=False).chat.id if args.here else None
+    hits = app.store.search(query, limit=args.limit, chat_id=chat_id)
+    if app.renderer.mode == "json":
+        print(json.dumps({"query": query, "results": hits}))
+        return 0
+    if not hits:
+        print(f"nothing found for: {query}")
+        return 1
+    what = {"prompt": "you asked", "answer": "answer", "comparison": "comparison"}
+    for h in hits:
+        who = app.renderer.name(h["provider"]) if h["provider"] else ""
+        place = f"{h['project']} / {h['chat']} · round {h['round']} · {what.get(h['kind'], h['kind'])}" + (f" ({who})" if who else "")
+        app.renderer.out(place, "bold")
+        app.renderer.out(f"   {h['snippet']}")
+    app.renderer.out("Open one: /chat use <name> (or /project use <name> first), then /read.", "dim")
+    return 0
+
+
+def cmd_judge(app: App, args: argparse.Namespace) -> int:
+    ctx = app.ctx()
+    if args.provider:
+        pid = app.engine.set_judge(ctx, args.provider)
+        print(f"Judge for chat {ctx.chat.name}: {app.renderer.name(pid)}")
+    else:
+        print(f"Judge for chat {ctx.chat.name}: {app.renderer.name(app.engine.judge_for(ctx))} "
+              f"(automatic comparison after each round: {'on' if auto_compare(app) else 'off'})")
+    return 0
+
+
+def cmd_compare_setting(app: App, args: argparse.Namespace) -> int:
+    app.store.set_meta("auto_compare", "off" if args.state == "off" else "on")
+    print("Automatic AI comparison after each round: " + ("off (type /adjudicate when you want one)"
+                                                         if args.state == "off" else "on"))
+    return 0
+
+
+def cmd_judgment(app: App, args: argparse.Namespace) -> int:
+    """Attach the reply you copied from a copy-and-paste judge (e.g. Perplexity)."""
+    from .providers.manual import ManualIO
+
+    ctx = app.ctx()
+    if args.file:
+        text = Path(args.file).expanduser().read_text()
+    elif not sys.stdin.isatty() and not app.interactive:
+        text = sys.stdin.read()
+    else:
+        text = ManualIO().paste() or ""
+    a = app.engine.submit_judgment(ctx, args.id, text)
+    app.renderer.print_analysis(a, app.store.get_round_by_id(a.round_id), reveal=True)
+    return 0 if a.result else 1
 
 
 def cmd_shell(app: App, args: argparse.Namespace) -> int:
@@ -1058,6 +1229,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dir", help="write a project/chat directory tree here")
     sp = add("read", cmd_read, "open the reader page: this chat formatted for reading in your browser")
     sp.add_argument("--no-open", action="store_true", help="write the page but do not open the browser")
+    sp = add("judge", cmd_judge, "show or set which AI compares the answers in this chat")
+    sp.add_argument("provider", nargs="?")
+    sp = add("auto-compare", cmd_compare_setting, "turn the automatic AI comparison after each round on or off")
+    sp.add_argument("state", choices=("on", "off"))
+    sp = add("judgment", cmd_judgment, "attach the reply you copied from a copy-and-paste judge (Perplexity)")
+    sp.add_argument("id", type=int)
+    sp.add_argument("--file")
+    sp = add("search", cmd_search, "search all past prompts, answers and comparisons")
+    sp.add_argument("words", nargs="+")
+    sp.add_argument("--here", action="store_true", help="only this chat")
+    sp.add_argument("--limit", type=int, default=20)
+    sp = add("backup", cmd_backup, "back up your Cockpit history now (`backup list` shows backups)")
+    sp.add_argument("action", nargs="?", choices=("now", "list"), default="now")
+    sp = add("restore", cmd_restore, "restore your Cockpit history from a backup file")
+    sp.add_argument("file")
+    sp.add_argument("--yes", action="store_true")
     sp = add("delete-chat", cmd_chat, "permanently delete a chat", aliases=["delete-session"])
     sp.add_argument("name")
     sp.add_argument("--yes", action="store_true")
@@ -1073,8 +1260,24 @@ def make_app(args: argparse.Namespace) -> App:
     store = Store(config.db_path)
     renderer = Renderer(config, mode=getattr(args, "mode", "auto"), raw=getattr(args, "raw", False),
                         no_color=getattr(args, "no_color", False) or bool(os.environ.get("NO_COLOR")))
-    return App(config, store, Cockpit(config, store), renderer,
-               project_override=getattr(args, "project", None), chat_override=getattr(args, "chat", None))
+    app = App(config, store, Cockpit(config, store), renderer,
+              project_override=getattr(args, "project", None), chat_override=getattr(args, "chat", None))
+    if not demo and str(config.db_path) != ":memory:":
+        from .backup import auto_backup
+
+        try:
+            auto_backup(store.db, config.db_path, keep=config.backup_keep, copy_to=config.backup_copy_to)
+        except Exception as e:  # noqa: BLE001 - a backup problem must be visible but never stop Cockpit
+            log.event("auto_backup_failed", error=f"{type(e).__name__}: {e}")
+            renderer.err.print(f"[yellow]note:[/] automatic backup failed: {e}")
+        try:
+            moved = move_old_saved_copies(app)
+            if moved and renderer.mode != "json":
+                renderer.err.print(f"[dim]Your saved chats moved from Documents to a private folder: {moved} "
+                                   "(type /saved to open it)[/]")
+        except OSError as e:
+            renderer.err.print(f"[yellow]note:[/] could not move saved copies out of Documents: {e}")
+    return app
 
 
 def dispatch(app: App, args: argparse.Namespace) -> int:

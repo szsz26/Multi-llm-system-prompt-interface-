@@ -160,7 +160,7 @@ class ClaudeCodeCLIAdapter(ProviderAdapter):
         return argv
 
     def env(self) -> dict[str, str]:
-        return clean_env(self.config.strip_env)
+        return clean_env(self.config.strip_env, self.config.keep_env)
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[AdapterEvent]:
         resume = request.native_session_id

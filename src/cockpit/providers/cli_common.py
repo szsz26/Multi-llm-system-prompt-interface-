@@ -24,10 +24,12 @@ from ..secrets import redact
 from .base import ErrorKind, ProviderError
 
 
-def clean_env(strip: Sequence[str]) -> dict[str, str]:
+def clean_env(strip: Sequence[str], keep: Sequence[str] = ()) -> dict[str, str]:
+    """The child's environment without settings that could make it bill an API key or send requests elsewhere."""
     env = dict(os.environ)
     for name in strip:
-        env.pop(name, None)
+        if name not in keep:
+            env.pop(name, None)
     return env
 
 
@@ -36,6 +38,15 @@ def which(binary: str, override: str | None = None) -> str | None:
         p = Path(override).expanduser()
         return str(p) if p.exists() else None
     return shutil.which(binary)
+
+
+def with_instruction(instruction: str | None, prompt: str) -> str:
+    """For clients with no separate instruction setting (Gemini's generic CLI, the Perplexity website):
+    put Cockpit's visible instruction - the same text every AI gets - clearly marked in front of the prompt."""
+    if not instruction:
+        return prompt
+    return ("[Instructions from Cockpit, sent the same to every AI]\n" + instruction.strip()
+            + "\n[End of instructions]\n\n" + prompt)
 
 
 def render_replay(messages: list[ChatMessage]) -> str:

@@ -1,4 +1,4 @@
-# LLM Cockpit: engineering review brief (v0.5.0)
+# LLM Cockpit: engineering review brief (v0.6.0)
 
 ## 1. What it is
 A local, single-process tool. One prompt goes to several AI "lanes" at once (Claude, ChatGPT/Codex, Grok, Perplexity, optionally Gemini). Each lane keeps its own isolated conversation. Cockpit then compares the answers, runs a blind judge, and sends user-reviewed feedback back. Its goal is to replace manually copy-pasting between the vendors' chat apps, and to use the user's existing **subscriptions** rather than paid APIs wherever an official path exists.
@@ -29,7 +29,7 @@ Models never see each other's output. Cross-model content reaches a lane only th
 | Lane | Invocation (argv; never a shell string) | Auth / billing | Status |
 |---|---|---|---|
 | Claude | `claude -p --output-format stream-json --verbose --include-partial-messages --tools WebSearch,WebFetch --allowedTools "WebSearch WebFetch" --max-turns 8 --strict-mcp-config --system-prompt "You are a helpful assistant." [--model] [--effort] [--resume ID] [--no-session-persistence]`. Prompt on **stdin**. | Claude subscription login (OAuth). `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` stripped from the child env. `doctor` reads `claude auth status`. | **Verified live:** streaming, resume, rerun, effort, web search, 5h/7d allowance capture |
-| ChatGPT | `codex [--search] exec --json --skip-git-repo-check -s read-only --color never -C <empty dir> [-m] [-c model_reasoning_effort=…] [--ephemeral] [resume ID] -`. Prompt on stdin. | ChatGPT plan via `codex login` (device code works). `OPENAI_API_KEY`/`CODEX_API_KEY` stripped. | **Verified live** on codex-cli 0.167 with ChatGPT sign-in: streaming, resume (follow-up remembered), web search, narration trimming. Codex is a coding agent, so its answers are not ChatGPT's. |
+| ChatGPT | `codex [--search] exec --json --skip-git-repo-check --color never -c default_permissions="cockpit" -c permissions.cockpit.filesystem={":minimal"="read",":workspace_roots"="read",<codex install dir>="read"} --disable apps --disable plugins --disable browser_use --disable browser_use_external --disable in_app_browser --disable computer_use -c model_provider="openai" -C <empty dir> [-m] [-c model_reasoning_effort=…] [--ephemeral] [resume ID] -`. Prompt on stdin. | ChatGPT plan via `codex login` (device code works). `OPENAI_API_KEY`/`CODEX_API_KEY` stripped. | **Verified live** on codex-cli 0.167 with ChatGPT sign-in: streaming, resume (follow-up remembered), web search, narration trimming. Codex is a coding agent, so its answers are not ChatGPT's. |
 | Grok | `grok --prompt-file <0600 tmp> --output-format streaming-json --tools web_search,web_fetch --allow web_fetch --no-subagents --system-prompt-override "…" --cwd <empty dir> [-m] [--reasoning-effort] [--resume ID]` | SuperGrok/grok.com login (device code). `XAI_API_KEY` stripped. | **Verified live** on grok 1.0.77. Runs **server-side X searches that no flag disables**; every query is recorded in `meta.searches`. |
 | Perplexity | `manual` lane: copy prompt and open `perplexity.ai/search?q=`; user pastes the answer (`cockpit lane paste perplexity`). Optional paid Sonar API lane. | User's own browser session; Cockpit never touches the site. | Built and tested with a fake clipboard and browser; paste path checked here with a labelled placeholder. Perplexity's terms forbid automating the site. |
 | Gemini | `agy -p "<prompt>"` (generic `command` transport) | Google AI Pro | **Unverified preset; off by default** |
@@ -72,9 +72,11 @@ Native vendor sessions are a cache. Cockpit's tree is the source of truth; a nat
 
 ## 7. Security
 - **Processes and files:** argv-only subprocesses; prompts via stdin or a 0600 temp file; empty per-lane working directories.
-- **Tools:** Claude and Grok get web tools only. Codex runs in a read-only sandbox, but it can still run read-only shell commands; these are logged.
+- **Tools:** Claude and Grok get web tools only. Codex has a shell: `-s read-only` still let it read any file (verified live: it printed a private file from `~`), so v0.6.0 uses a Codex permission profile instead (reads limited to `:minimal`, its workspace and its own install dir; no writes). `-s` is NOT passed, because it overrides the profile. `doctor --live` plants a canary file in `~` and checks Codex cannot read it (passed live here on Linux/bubblewrap; on macOS Codex uses Seatbelt, so the same check should be run there).
+- **Billing:** every lane's child environment drops all vendors' API keys and redirect/alternate-billing switches (`*_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY`, `GOOGLE_GENAI_USE_VERTEXAI`, ...; `keep_env` exempts names for unusual setups). Before each subscription run or judge run, `engine._billing_block` asks the client for its sign-in state (`claude auth status`, `codex login status`, `grok models`) and blocks unless it confirms the plan; a confirmation is trusted for 10 minutes, anything else is re-checked once then blocked. Codex is pinned to `model_provider="openai"`.
+- **Reader page:** artifact pages carry their own CSP as the first element (no `unsafe-eval`, images data/blob only, `connect-src 'none'`), so it holds even when the file is opened directly; SVG is parsed and stripped of scripts, handlers, external refs and `foreignObject`; web images are click-to-load; the page has `default-src 'none'`. (A `srcdoc` approach was rejected: srcdoc frames inherit the page's nonce-only script policy, which would stop artifacts from running.)
 - **Credentials:** API keys stripped from subscription CLIs. Keys come only from env or an argv `api_key_command`, are never stored, and are redacted in errors (`secrets.redact`).
-- **Storage:** DB 0600 in a 0700 directory; `umask 077`; `PRAGMA secure_delete`; WAL checkpoint after deletes. Exports are 0600.
+- **Storage:** DB 0600 in a 0700 directory; `umask 077`; `PRAGMA secure_delete`; WAL checkpoint after deletes. Exports are 0600. Readable copies live next to the DB (not `~/Documents`). Daily + pre-upgrade + pre-restore snapshots via the SQLite backup API, integrity-checked, atomic rename (`backup.py`); optional copy to a user folder is off by default.
 - **Input validation:** model names checked (`validate_model_name`).
 - **Not done:** encryption at rest.
 
@@ -85,22 +87,23 @@ Native vendor sessions are a cache. Cockpit's tree is the source of truth; a nat
 - **Grok:** answers may rest on X posts.
 
 ## 9. Testing
-141 tests, no network, $0 cost.
+160 tests, no network, $0 cost.
 
 | File | Tests | Covers |
 |---|---|---|
 | `test_isolation.py` | 7 | lane, chat and project isolation |
 | `test_rounds_toggles.py` | 14 | round integrity, mute vs one-shot selection |
-| `test_branching.py` | 7 | edit and branch reconstruction |
+| `test_branching.py` | 8 | edit and branch reconstruction |
 | `test_attempts_stop_failures.py` | 13 | stop, retry, rerun, failures, streaming order |
 | `test_judge_feedback.py` | 14 | judge isolation, the spec's false-consensus fixtures, feedback disclosure and editing |
 | `test_billing.py` | 8 | API guard |
-| `test_manual_lane.py` | 9 | Perplexity helper |
-| `test_cli_transports.py` | 9 | fake `claude` / `codex` / `grok` binaries assert argv, stdin, env stripping, resume, fallback |
-| `test_parsers.py` | 30 | every stream parser, using real captured output where available |
-| `test_reader.py` | 5 | reader page: Markdown made safe, artifacts sandboxed, names in the comparison, short terminal recap |
+| `test_manual_lane.py` | 12 | Perplexity helper, shared instruction, copy-and-paste judge, per-chat judge |
+| `test_cli_transports.py` | 14 | fake `claude` / `codex` / `grok` / `agy` binaries: argv, stdin, env stripping, Codex file lock, sign-in check blocks API-key / signed-out lanes (and judges), session forgotten after failure |
+| `test_parsers.py` | 34 | every stream parser, using real captured output where available |
+| `test_reader.py` | 7 | reader page: Markdown made safe, artifacts sandboxed, names in the comparison, short terminal recap |
 | `test_next_round.py` | 6 | per-lane next round, paste stays one prompt, export shows what each AI was sent |
-| `test_store_security_cli.py` | 10 | migration, permissions, CLI end-to-end |
+| `test_store_security_cli.py` | 16 | migration, permissions, CLI end-to-end, two-window race |
+| `test_history.py` | 7 | backups, retention, copy-to folder, restore, pre-upgrade snapshot, search, moving saved copies |
 
 **Live runs in this session (real subscriptions):**
 - Claude, ChatGPT and Grok, in parallel rounds (three-way round on 9 Nov 2026: all three cited the central bank's Bs 11.81/USD for 7–9 Nov).
@@ -110,11 +113,11 @@ Native vendor sessions are a cache. Cockpit's tree is the source of truth; a nat
 
 ## 10. Open questions for the reviewer
 1. Is wrapping vendor CLIs the right long-term transport, given vendor-terms risk and CLI output-format drift? Each parser is isolated in one adapter file.
-2. Is `commit_exchange`'s compare-and-swap sufficient for two Cockpit processes on one database?
-3. Is branch reconstruction in `_head_before` correct for lanes that were skipped or failed before the fork?
+2. `commit_exchange` runs inside `BEGIN IMMEDIATE`, and a two-connection race test now shows exactly one commit wins. Is that enough, or should a conflicted lane be retried automatically?
+3. `_head_before` now has a test for lanes that were skipped and failed before the fork. Are there other shapes worth covering?
 4. Is the `answer_from` narration trimming safe, or could it cut a real answer?
 5. Error classification in `cli_common.classify_cli_error` is keyword-based. Is it acceptable?
-6. Codex's read-only sandbox still allows read-only shell commands. Is that acceptable?
+6. The Codex file lock relies on Codex's permission profiles (new in recent versions). Is the canary check in `doctor --live` a sufficient guard against a Codex update silently changing that behaviour?
 7. Grok's X search can't be turned off. Should that lane be labelled differently in comparisons?
 8. Deferred work: context checkpoints, catch-up packets, file attachments, web UI, Obsidian memory, encryption at rest.
 
@@ -122,7 +125,7 @@ Native vendor sessions are a cache. Cockpit's tree is the source of truth; a nat
 ```bash
 python3 -m venv .venv && . .venv/bin/activate && pip install -e ".[dev]"
 cockpit --demo          # fake lanes, no accounts needed
-pytest                  # 141 tests
+pytest                  # 160 tests
 cockpit doctor --live   # real lanes: install and sign in to each CLI first
 ```
 

@@ -182,7 +182,7 @@ class GrokCLIAdapter(ProviderAdapter):
             parser = GrokParser(self.provider_id, resuming=bool(resume))
             res = CLIResult()
             async for line in run_cli(self.provider_id, self.build_argv(binary, request, path, resume), stdin_text=None,
-                                      cwd=self.workdir or Path.cwd(), env=clean_env(self.config.strip_env),
+                                      cwd=self.workdir or Path.cwd(), env=clean_env(self.config.strip_env, self.config.keep_env),
                                       idle_timeout=self.config.idle_timeout, result=res):
                 for ev in parser.feed_line(line):
                     yield ev
@@ -204,7 +204,7 @@ class GrokCLIAdapter(ProviderAdapter):
         try:
             proc = await asyncio.create_subprocess_exec(binary, "models", stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL,
-                                                        env=clean_env(self.config.strip_env))
+                                                        env=clean_env(self.config.strip_env, self.config.keep_env))
             out = (await asyncio.wait_for(proc.communicate(), timeout=30))[0].decode("utf-8", "replace")
         except (OSError, asyncio.TimeoutError):
             out = ""
@@ -221,7 +221,8 @@ class GrokCLIAdapter(ProviderAdapter):
             report.authenticated, report.subscription_path = True, False
             report.billing_warnings.append("Grok is signed in with an API/deployment key - runs would bill the API. "
                                            "Run `grok logout` then `grok login` with your SuperGrok account.")
-        elif "log in" in low or "login" in low or "not logged" in low or "sign in" in low:
+        elif ("log in" in low or "login" in low or "not logged" in low or "sign in" in low
+              or "not authenticated" in low or "unauthenticated" in low):
             report.authenticated = False
             report.remediation.append("run `grok login` (or `grok login --device-auth`) with your SuperGrok account")
         else:

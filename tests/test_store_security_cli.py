@@ -198,3 +198,33 @@ def test_shell_translation():
     assert to_argv("/edit 3 new words") == ["edit", "3", "--", "new words"]
     assert to_argv("/pause grok") == ["mute", "grok"]
     assert to_argv("/quit") is None
+
+
+def test_two_cockpit_windows_cannot_interleave_a_lane(tmp_path):
+    """Two processes on one database: the lane-head compare-and-swap lets exactly one commit win."""
+    import threading
+
+    from cockpit.store import Store
+
+    a, b = Store(tmp_path / "shared.db"), Store(tmp_path / "shared.db")
+    p = a.get_or_create_project("p")
+    chat = a.create_chat(p.id, "c")
+    branch = a.list_branches(chat.id)[0]
+    results = []
+
+    def commit(store, text):  # each window started its own round from the same point in the lane
+        rnd = store.create_round(chat.id, branch.id, "blast", "q " + text)
+        run = store.add_run(rnd.id, "claude", status=__import__("cockpit.domain", fromlist=["RunStatus"]).RunStatus.QUEUED)
+        att = store.add_attempt(run, "initial")
+        results.append(store.commit_exchange(attempt_id=att.id, run_id=run, chat_id=chat.id, provider="claude",
+                                             branch_id=branch.id, expected_head=None, parent_id=None,
+                                             user_text="q", assistant_text=text, native_session_id=None))
+
+    threads = [threading.Thread(target=commit, args=(s, t)) for s, t in ((a, "from window A"), (b, "from window B"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r is None for r in results) == [False, True]  # one wins, the other is told it conflicted
+    head = a.get_head(branch.id, "claude").head_message_id
+    assert a.db.execute("SELECT COUNT(*) FROM messages WHERE role='assistant'").fetchone()[0] == 1 and head

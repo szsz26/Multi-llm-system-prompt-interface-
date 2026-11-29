@@ -36,19 +36,21 @@ KATEX_CSS = (f"{CDN}/KaTeX/0.16.9/katex.min.css", "sha384-n8MVd4RsNIU0tAv4ct0nTa
 MERMAID_JS = (f"{CDN}/mermaid/10.9.0/mermaid.min.js", "sha384-6F4Ibv/ylL12O35KFWTeGTHuBKDz5L6yjKsgv3QHQ8s4NTqlDXq7kMlYXGs7MHFc")
 
 SCRIPT_CDNS = "https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com"
-# What an artifact may do inside its sandboxed frame: run its own scripts and load libraries
-# from three CDNs. It may not call out to the network (connect-src 'none') or submit forms.
+# What an AI-written page may do. This policy is written INTO the saved file, so it applies inside the
+# reader's sandboxed frame and also if the file is opened on its own: run its own scripts and load
+# libraries from three script CDNs - nothing else. No images or media from the web, no fonts from
+# elsewhere, no network calls (connect-src 'none'), no forms, no eval.
 ARTIFACT_CSP = (
-    f"default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' {SCRIPT_CDNS}; "
-    f"style-src 'unsafe-inline' {SCRIPT_CDNS} https://fonts.googleapis.com; "
-    f"font-src data: https://fonts.gstatic.com {SCRIPT_CDNS}; img-src https: data: blob:; "
-    "media-src https: data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'"
+    f"default-src 'none'; script-src 'unsafe-inline' {SCRIPT_CDNS}; style-src 'unsafe-inline' {SCRIPT_CDNS}; "
+    f"font-src data: {SCRIPT_CDNS}; img-src data: blob:; media-src data: blob:; "
+    "connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
 )
 
 KIND_LABEL = {"page": "Web page", "diagram": "Diagram", "drawing": "Drawing", "document": "Document"}
 COLORS = {"claude": "#c15f3c", "openai": "#0f8a6c", "grok": "#5b5bd6", "perplexity": "#1a8a9c", "gemini": "#2f6fde"}
 _SAFE_LINK = re.compile(r"^(https?:|mailto:|#)", re.I)
 _SAFE_IMG = re.compile(r"^(https:|data:image/(png|jpeg|gif|webp);)", re.I)
+_DATA_IMG = re.compile(r"^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$", re.I)
 
 
 def esc(x: Any) -> str:
@@ -115,18 +117,56 @@ _FIT = ("<script>(function(){function r(){try{var h=document.documentElement.get
 
 
 def sandbox_page(code: str) -> str:
-    """The AI's page plus a policy that keeps it from calling out to the network."""
-    meta = f'<meta http-equiv="Content-Security-Policy" content="{esc(ARTIFACT_CSP)}">'
-    if re.search(r"</body\s*>", code, re.I):
-        code = re.sub(r"(</body\s*>)", lambda m: _FIT + m.group(1), code, count=1, flags=re.I)
-    else:
-        code = code + _FIT
-    if re.search(r"<head[^>]*>", code, re.I):
-        return re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + meta, code, count=1, flags=re.I)
-    if re.search(r"<html[^>]*>", code, re.I):
-        return re.sub(r"(<html[^>]*>)", lambda m: m.group(1) + f"<head><meta charset=\"utf-8\">{meta}</head>", code,
-                      count=1, flags=re.I)
-    return f'<!doctype html><html><head><meta charset="utf-8">{meta}</head><body>{code}</body></html>'
+    """The AI's page with the lockdown policy as the very first thing in the file (right after any doctype),
+    before any of the AI's own markup or scripts. The browser puts it in the head, so it is in force
+    before anything the AI wrote runs - whether the file is shown in the reader or opened on its own."""
+    meta = f'<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{esc(ARTIFACT_CSP)}">'
+    code = code.lstrip("\ufeff")
+    m = re.match(r"\s*(<!doctype[^>]*>)", code, re.I)
+    doctype, rest = (m.group(1), code[m.end():]) if m else ("<!doctype html>", code)
+    tail = list(re.finditer(r"</body\s*>", rest, re.I))
+    rest = rest[:tail[-1].start()] + _FIT + rest[tail[-1].start():] if tail else rest + _FIT
+    return f"{doctype}\n{meta}\n{rest}"
+
+
+_SVG_DROP = {"script", "foreignobject", "iframe", "embed", "object", "handler", "listener"}
+
+
+def clean_svg(code: str) -> str | None:
+    """A drawing with scripts, event handlers, outside links and embedded HTML removed. None if it isn't
+    a plain SVG (or uses DTD/entity tricks), in which case it is shown as code instead."""
+    import xml.etree.ElementTree as ET
+
+    if re.search(r"<!(doctype|entity)", code, re.I):
+        return None
+    try:
+        root = ET.fromstring(code.strip().lstrip("\ufeff"))
+    except ET.ParseError:
+        return None
+    if root.tag.rsplit("}", 1)[-1].lower() != "svg":
+        return None
+
+    def local(n: str) -> str:
+        return n.rsplit("}", 1)[-1].lower()
+
+    for parent in list(root.iter()):
+        for child in list(parent):
+            if local(child.tag) in _SVG_DROP:
+                parent.remove(child)
+    for el in root.iter():
+        for k in list(el.attrib):
+            v = el.attrib[k].strip().lower()
+            if local(k).startswith("on") or (local(k) == "href" and not v.startswith("#")
+                                             and not _DATA_IMG.match(el.attrib[k].strip())):
+                del el.attrib[k]
+            elif "javascript:" in v or "url(http" in v.replace(" ", ""):
+                del el.attrib[k]
+    for st in root.iter():
+        if local(st.tag) == "style" and st.text and re.search(r"@import|url\(\s*['\"]?(https?:|//)", st.text, re.I):
+            st.text = re.sub(r"@import[^;]*;?|url\([^)]*\)", "", st.text, flags=re.I)
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    return ET.tostring(root, encoding="unicode")
 
 
 def mermaid_page(title: str, code: str) -> str:
@@ -192,7 +232,8 @@ def _fence(self: Any, tokens: Any, idx: int, options: Any, env: dict[str, Any]) 
             inner = render_markdown(code, arts, depth + 1)
             return _card(kind, title, f'<div class="doc prose">{inner}</div>', "markdown", code)
         if kind == "drawing":
-            url = arts.save("svg", code)  # type: ignore[union-attr]
+            clean = clean_svg(code)
+            url = arts.save("svg", clean) if clean else None  # type: ignore[union-attr]
             if url:
                 return _card(kind, title, f'<img class="drawing" src="{esc(url)}" alt="{esc(title)}">', "xml", code)
         else:
@@ -219,10 +260,14 @@ def _image(self: Any, tokens: Any, idx: int, options: Any, env: Any) -> str:
     tok = tokens[idx]
     src = str(tok.attrGet("src") or "")
     alt = esc(tok.content or "")
-    if not _SAFE_IMG.match(src):
+    if _DATA_IMG.match(src):  # an image inside the answer itself: nothing to fetch
+        return f'<img src="{esc(src)}" alt="{alt}">'
+    if not src.lower().startswith("https://"):
         return f'<span class="noimg">[image: {alt}]</span>'
-    return (f'<img src="{esc(src)}" alt="{alt}" loading="lazy" referrerpolicy="no-referrer"'
-            + (f' title="{esc(tok.attrGet("title"))}"' if tok.attrGet("title") else "") + ">")
+    # A web image is NOT fetched by itself (that would tell the site you opened the page). One click loads it.
+    host = re.sub(r"^https://([^/?#]+).*$", r"\1", src)
+    return (f'<span class="ximg"><button type="button" data-img="{esc(src)}" data-alt="{alt}">'
+            f'Load image{": " + alt if alt else ""}</button><span class="ximg-host">from {esc(host)}</span></span>')
 
 
 def _markdown() -> MarkdownIt:
@@ -450,7 +495,7 @@ def build_reader(app: Any, ctx: Any, root: Path, name: str) -> Path:
         answers = "".join(_answer(app, rnd, r, folder, detail_rel) for r in runs)
         glance = ""
         for a in st.analyses_for_round(rnd.id):
-            if a.result:
+            if a.result and a.status != "superseded":
                 names = {str(lbl).upper(): (v["provider"], disp(v["provider"])) for lbl, v in (a.label_map or {}).items()}
                 g = glance_html(a, names, disp(a.judge_provider))
                 if a.kind == "synthesis":
@@ -478,7 +523,10 @@ def build_reader(app: Any, ctx: Any, root: Path, name: str) -> Path:
     page = _PAGE.format(
         title=esc(ctx.chat.name), project=esc(ctx.project.name), body=body, jump="".join(jump), nonce=nonce,
         version=version, vfile=esc(quote(vfile)), rounds=len(rounds), key=esc(f"{ctx.project.name}/{ctx.chat.name}"),
-        csp=esc(f"script-src 'nonce-{nonce}' https://cdnjs.cloudflare.com; object-src 'none'; base-uri 'none'; form-action 'none'"),
+        csp=esc(f"default-src 'none'; script-src 'nonce-{nonce}' https://cdnjs.cloudflare.com; "
+                f"style-src 'unsafe-inline' https://cdnjs.cloudflare.com; font-src data: https://cdnjs.cloudflare.com; "
+                "img-src 'self' file: data: https:; frame-src 'self' file:; connect-src 'none'; "
+                "object-src 'none'; base-uri 'none'; form-action 'none'"),
         hl_js=HLJS_JS[0], hl_js_i=HLJS_JS[1], hl_l=HLJS_LIGHT[0], hl_l_i=HLJS_LIGHT[1], hl_d=HLJS_DARK[0], hl_d_i=HLJS_DARK[1],
         k_js=KATEX_JS[0], k_js_i=KATEX_JS[1], k_css=KATEX_CSS[0], k_css_i=KATEX_CSS[1], css=_CSS, js=_JS)
     target = root / f"{name}.html"
@@ -559,6 +607,8 @@ body.side .answers{display:grid;grid-template-columns:repeat(auto-fit,minmax(430
 .prose img{max-width:100%;height:auto;border-radius:10px;margin:.4em 0}
 .prose code{font:.85em var(--mono);background:var(--soft);padding:.12em .38em;border-radius:5px}
 .noimg{color:var(--muted);font-style:italic}
+.ximg{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;margin:.2em 0;font-family:var(--sans)}
+.ximg-host{font-size:12.5px;color:var(--muted)}
 .tablewrap{overflow-x:auto;margin:0 0 1.1em;border:1px solid var(--rule);border-radius:10px}
 .prose table{border-collapse:collapse;width:100%;font:15.5px/1.5 var(--sans);overflow-wrap:normal}
 .prose th,.prose td{padding:9px 13px;text-align:left;vertical-align:top;border-bottom:1px solid var(--rule);min-width:6.5em;overflow-wrap:break-word}
@@ -630,6 +680,8 @@ _JS = r"""
     if(b.id==='side'){var on=!B.classList.contains('side');side(on);set(ls,'cockpit-side',on?'1':'0');return}
     if(b.id==='openall'){var all=document.querySelectorAll('details.round'),open=b.dataset.o!=='1';
       all.forEach(function(d,i){d.open=open||i===all.length-1});b.dataset.o=open?'1':'0';b.textContent=open?'Close older rounds':'Open all rounds';return}
+    if(b.dataset.img){var im=new Image();im.alt=b.dataset.alt||'';im.referrerPolicy='no-referrer';im.loading='lazy';
+      im.src=b.dataset.img;b.parentNode.replaceWith(im);return}
     var fig=b.closest('.artifact');
     if(b.dataset.copy==='answer'){copy(b.closest('.answer').querySelector('textarea.raw').value,b);return}
     if(b.dataset.copy==='code'){copy(b.closest('.code').querySelector('code').textContent,b);return}

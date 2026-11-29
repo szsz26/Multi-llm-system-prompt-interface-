@@ -92,3 +92,21 @@ def test_native_session_not_reused_on_new_branch(harness):
                      "native-123", h.store.get_head(main.branch.id, "claude").head_message_id)
     h.run(h.engine.edit(main, 3, "R3'", sink=h.sink))
     assert h.calls("claude")[-1].native_session_id is None  # canonical transcript replayed instead
+
+
+def test_edit_rebuilds_a_lane_that_skipped_and_failed_before_the_fork(harness):
+    from cockpit.providers.base import ErrorKind, ProviderError
+
+    h = harness(providers=["claude", "gemini"])
+    h.send("R1: analyze X", fresh=True)
+    h.send("R2: focus on regulation", selection=Selection(only=["claude"]))  # gemini skipped
+    h.behaviors["gemini"].fail = ProviderError(ErrorKind.SERVER, "boom")
+    h.send("R3: and pricing")  # gemini fails
+    h.behaviors["gemini"].fail = None
+    h.send("R4: final view")
+    assert h.store.run_for(h.engine.round(h.refresh(), 3).id, "gemini").status != RunStatus.COMPLETE
+    h.run(h.engine.edit(h.refresh(), 4, "R4': final view in USD", sink=h.sink))
+    msgs = [m.content for m in h.calls("gemini")[-1].messages]
+    # gemini's own record before R4 is only R1 (+ its answer): nothing from the skipped R2, no half of the failed R3
+    assert msgs[0].startswith("R1") and secret("gemini") in msgs[1] and msgs[-1].startswith("R4'")
+    assert not any(m.startswith(("R2:", "R3:")) for m in msgs) and len(msgs) == 3

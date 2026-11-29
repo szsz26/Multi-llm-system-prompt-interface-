@@ -56,6 +56,9 @@ class ProviderConfig:
     strip_env: list[str] = field(default_factory=list)  # env vars removed so the CLI can't bill an API key
     verified: bool = True  # False = preset built from docs but not exercised end-to-end
     web_search: bool = True  # let this lane search the web (where its transport supports it)
+    file_lock: bool = True  # codex: the agent may read only its own empty folder and system files, not your files
+    billing_check: bool = True  # before each run, confirm the CLI is signed in with your plan (not an API key)
+    keep_env: list[str] = field(default_factory=list)  # names to exempt from strip_env (unusual setups only)
     enabled_by_default: bool = True
     aliases: list[str] = field(default_factory=list)
 
@@ -70,29 +73,41 @@ BUILTIN_PROVIDERS: list[ProviderConfig] = [
     ProviderConfig(
         id="claude", kind="anthropic", display_name="Claude", model="claude-opus-5-5",
         transport="claude-code", api_key_env=["ANTHROPIC_API_KEY"], max_tokens=16000, aliases=["anthropic"],
-        strip_env=["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        strip_env=["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
+                   "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_FOUNDRY_API_KEY",
+                   "ANTHROPIC_FOUNDRY_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                   "CLAUDE_CODE_USE_FOUNDRY", "AWS_BEARER_TOKEN_BEDROCK"],
     ),
     ProviderConfig(
         id="openai", kind="openai", display_name="ChatGPT", model="default", api_model="gpt-5.5",
         transport="codex", api_key_env=["OPENAI_API_KEY"], aliases=["chatgpt", "gpt"],
-        strip_env=["OPENAI_API_KEY", "CODEX_API_KEY"],
+        strip_env=["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "AZURE_OPENAI_API_KEY",
+                   "AZURE_OPENAI_ENDPOINT"],
     ),
     ProviderConfig(
         id="gemini", kind="gemini", display_name="Gemini", model="default", api_model="gemini-3.7-flash",
         transport="command", command=["agy", "-p", "{prompt}"], prompt_via="arg", output_format="plain",
         api_key_env=["GEMINI_API_KEY", "GOOGLE_API_KEY"], aliases=["google"],
-        strip_env=["GEMINI_API_KEY", "GOOGLE_API_KEY"], verified=False,
+        strip_env=["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS",
+                   "GOOGLE_CLOUD_PROJECT", "GOOGLE_GEMINI_BASE_URL"], verified=False,
         enabled_by_default=False,  # off unless you `cockpit unmute gemini` in a chat
     ),
     ProviderConfig(
         id="grok", kind="xai", display_name="Grok", model="default", api_model="grok-4.6",
-        transport="grok", api_key_env=["XAI_API_KEY"], aliases=["xai"], strip_env=["XAI_API_KEY"],
+        transport="grok", api_key_env=["XAI_API_KEY"], aliases=["xai"], strip_env=["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY"],
     ),
     ProviderConfig(
         id="perplexity", kind="perplexity", display_name="Perplexity", model="default", api_model="sonar-pro",
         transport="manual", api_key_env=["PERPLEXITY_API_KEY", "PPLX_API_KEY"], aliases=["pplx", "sonar"],
     ),
 ]
+
+# Every CLI also loses the OTHER providers' keys and redirects: an agent with a shell (Codex) could
+# otherwise read them from its environment, and no CLI needs another vendor's credentials.
+_ALL_STRIP = sorted({name for p in BUILTIN_PROVIDERS for name in p.strip_env})
+for _p in BUILTIN_PROVIDERS:
+    if _p.transport != "api":
+        _p.strip_env = list(_ALL_STRIP)
 
 NOT_ALIASES = {
     "codex": (
@@ -129,6 +144,18 @@ DEFAULT_CHAT_STYLE = (
 )
 
 
+OLD_DOCUMENTS_DIR = "~/Documents/LLM Cockpit"  # where v0.4-v0.5 saved readable copies
+
+
+def _autosave_setting(defaults: dict) -> str | None:
+    if "autosave_dir" not in defaults:
+        return "default"
+    value = str(defaults["autosave_dir"]).strip()
+    if not value:
+        return None  # turned off
+    return "default" if value == OLD_DOCUMENTS_DIR else value  # the old template value is not a deliberate choice
+
+
 @dataclass
 class CockpitConfig:
     home: Path
@@ -141,7 +168,11 @@ class CockpitConfig:
     pricing: dict[str, Pricing] = field(default_factory=dict)
     api: ApiDefaults = field(default_factory=ApiDefaults)
     demo: bool = False
-    autosave_dir: str | None = "~/Documents/LLM Cockpit"  # readable copy of every chat, refreshed after each round
+    # readable copy of every chat, refreshed after each round. "default" = a private folder next to the
+    # database (not Documents, which may sync to iCloud). "" turns saving off. Any other value is a folder.
+    autosave_dir: str | None = "default"
+    backup_keep: int = 14  # automatic daily database snapshots to keep
+    backup_copy_to: str | None = None  # optional extra copy of each snapshot (e.g. a Google Drive folder); off
     reader: bool = True  # also keep a formatted reader page there and show it in the browser
     chat_style: str | None = DEFAULT_CHAT_STYLE
 
@@ -277,7 +308,9 @@ def load_config(config_path: Path | None = None, *, demo: bool = False, home: Pa
         system_prompt=defaults.get("system_prompt") or None,
         min_responses_for_analysis=int(defaults.get("min_responses_for_analysis", 2)),
         pricing=pricing, api=api, demo=demo,
-        autosave_dir=(str(defaults["autosave_dir"]) or None) if "autosave_dir" in defaults else "~/Documents/LLM Cockpit",
+        autosave_dir=_autosave_setting(defaults),
+        backup_keep=int(defaults.get("backup_keep", 14)),
+        backup_copy_to=(str(defaults["backup_copy_to"]).strip() or None) if defaults.get("backup_copy_to") else None,
         reader=bool(defaults.get("reader", True)),
         chat_style=(str(defaults["chat_style"]).strip() or None) if "chat_style" in defaults else DEFAULT_CHAT_STYLE,
     )
@@ -292,7 +325,11 @@ CONFIG_TEMPLATE = """\
 
 [defaults]
 judge = "claude"             # default judge / analyzer / synthesizer (switch any time with --judge)
-autosave_dir = "~/Documents/LLM Cockpit"   # readable copy of every chat after each round ("" turns it off)
+autosave_dir = "default"     # readable copy of every chat after each round: "default" = private folder next to
+                             # the database (open it with /saved); or a folder of your choice; "" turns it off
+backup_keep = 14             # daily database snapshots kept (in the backups folder next to the database)
+# backup_copy_to = "~/Library/CloudStorage/GoogleDrive-you@example.com/My Drive/Cockpit backups"
+                             # optional: also copy each snapshot there. Off by default - chats can be confidential.
 reader = true                # formatted reader page in your browser (answers, tables, artifacts); false = read in the terminal
 # chat_style = "..."         # the VISIBLE instruction every AI gets so it answers like in its chat app.
                              # See it with `cockpit status`; set your own text here, or "" to send none.

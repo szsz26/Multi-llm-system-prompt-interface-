@@ -42,7 +42,7 @@ from .domain import (
 from .feedback import DEFAULT_INSTRUCTION, compose_message, render_packet
 from .memory import ContextQuery, MemoryProvider, NullMemoryProvider, RoundRecord, render_context_block
 from .providers import api_config, build_adapter
-from .providers.cli_common import render_replay
+from .providers.cli_common import render_replay, with_instruction
 from .providers.base import (
     ChatRequest, ErrorKind, NativeSession, ProviderAdapter, ProviderError, ResponseMeta, TextDelta, Usage,
     validate_model_name,
@@ -157,6 +157,7 @@ class Cockpit:
         self._task_rounds: dict[str, int] = {}
         self._stop_reasons: dict[tuple[int, str], str] = {}
         self._completed: set[tuple[int, str]] = set()
+        self._billing_ok: dict[str, float] = {}  # lane -> time until which its subscription sign-in is trusted
 
     # ------------------------------------------------------------------
     # Navigation: projects, chats, branches
@@ -377,6 +378,39 @@ class Cockpit:
                 return run.attempt.assistant_message_id
             return run.context_head_id
         return None
+
+    BILLING_TRUST_S = 600
+
+    async def _billing_block(self, adapter: ProviderAdapter, cfg: ProviderConfig) -> str | None:
+        """Subscription lanes only run once the client confirms it is signed in with the plan (not an API key).
+        A confirmed result is trusted for 10 minutes; anything else is re-checked once, then the run is blocked.
+        There is never a fallback to the paid API."""
+        if cfg.billing != Billing.SUBSCRIPTION or adapter.transport in ("manual", "fake") or not cfg.billing_check:
+            return None
+        now = time.monotonic()
+        if self._billing_ok.get(cfg.id, 0) > now:
+            return None
+        route, detail = "unknown", ""
+        for tries in range(2):
+            try:
+                route, detail = await adapter.billing_route()
+            except Exception as e:  # noqa: BLE001 - a broken status command must block, not crash
+                route, detail = "unknown", f"{type(e).__name__}: {e}"
+            if route == "subscription":
+                self._billing_ok[cfg.id] = now + self.BILLING_TRUST_S
+                return None
+            if route == "missing":
+                return None  # the run itself fails right away with a clear "not installed" - nothing can be billed
+            if route == "api" or tries:
+                break
+            await asyncio.sleep(1.5)  # status commands can blip while a sign-in refreshes
+        name = cfg.display_name
+        if route == "api":
+            return f"{name} is signed in with an API key, so this run would bill the API - blocked. {detail}"
+        if route == "signed_out":
+            return f"{name} is not signed in - blocked. {detail}"
+        return (f"could not confirm that {name} will use your subscription ({detail}) - blocked. Run `cockpit doctor`; "
+                f"if you are sure, set billing_check = false under [providers.{cfg.id}] in config.toml")
 
     def _api_block(self, pid: str, via_api: bool, model: str, messages: list[ChatMessage], allow_api: bool) -> str | None:
         if self.lane_config(pid, via_api).billing != Billing.API:
@@ -611,6 +645,11 @@ class Cockpit:
              effort=effort, granularity=adapter.streaming_granularity)
         for n in notes:
             emit(EventType.NOTICE, n)
+        block = await self._billing_block(adapter, cfg)
+        if block:
+            self._fail(plan, attempt.id, prev, t0, RunStatus.NEEDS_REAUTH, "billing_unverified", block, "", started=False)
+            emit(EventType.RUN_ERROR, block, kind="billing_unverified", status=RunStatus.NEEDS_REAUTH.value)
+            return
 
         def on_delta(text: str) -> None:
             partial.append(text)
@@ -704,11 +743,11 @@ class Cockpit:
                  emit: Callable[..., None]) -> None:
         """Give the prompt to the user (clipboard + their browser); the lane waits for their pasted answer."""
         if plan.parent_id is None:
-            mode, text = "new_thread", plan.input_text
+            mode, text = "new_thread", with_instruction(request.system_prompt, plan.input_text)
         elif plan.native_session_id == WEB_THREAD:
-            mode, text = "continue_thread", plan.input_text
+            mode, text = "continue_thread", plan.input_text  # that web chat already has the instruction
         else:  # web conversation is not in sync (branch, fresh re-entry, rerun): start a new one with the history
-            mode, text = "replay", render_replay(request.messages)
+            mode, text = "replay", with_instruction(request.system_prompt, render_replay(request.messages))
         h = adapter.handoff(text, mode)
         saved = None
         if not h.copied:
@@ -769,7 +808,7 @@ class Cockpit:
         return self.store.get_run(run.id)
 
     def _fail(self, plan: RunPlan, attempt_id: int, prev: Run, t0: float, status: RunStatus, kind: str,
-              message: str, partial: str) -> None:
+              message: str, partial: str, started: bool = True) -> None:
         self.store.update_attempt(
             attempt_id, status=status, error_kind=kind, error_message=message, raw_output=partial or None,
             output_text=partial or None, ended_at=now_iso(), latency_ms=int((time.monotonic() - t0) * 1000),
@@ -778,7 +817,18 @@ class Cockpit:
             self.store.set_run_status(plan.run_id, RunStatus.COMPLETE)  # a failed rerun never replaces a good answer
         else:
             self.store.set_run_status(plan.run_id, status, current_attempt_id=attempt_id)
+        if started:
+            self._forget_native(plan)
         log.event("run_failed", logging.WARNING, provider=plan.provider, status=status.value, kind=kind)
+
+    def _forget_native(self, plan: RunPlan) -> None:
+        """After a failed, stopped or conflicted run the vendor's own session may hold a half-finished turn that
+        Cockpit never kept. Stop resuming it: the next run replays Cockpit's own record into a fresh session."""
+        run = self.store.get_run(plan.run_id)
+        branch_id = self.store.get_round_by_id(run.round_id).branch_id
+        head = self.store.get_head(branch_id, plan.provider)
+        if head.native_session_id or head.native_head_id is not None:
+            self.store.set_head(branch_id, plan.provider, head.head_message_id, None, None)
 
     # ------------------------------------------------------------------
     # Comparison (local, every round) and analyses (judge runs)
@@ -813,6 +863,40 @@ class Cockpit:
             notes.append(f"Only {len(done)} completed response(s): nothing to compare yet.")
         return {"round": rnd, "runs": runs, "sources": rep, "notes": notes}
 
+    def judge_for(self, ctx: Ctx) -> str:
+        """This chat's judge (set with /judge), else the default from config.toml."""
+        return self.store.get_meta(f"judge:{ctx.chat.id}") or self.config.judge
+
+    def set_judge(self, ctx: Ctx, pid: str) -> str:
+        pid = self.config.resolve_provider(pid)
+        self.store.set_meta(f"judge:{ctx.chat.id}", pid)
+        return pid
+
+    def submit_judgment(self, ctx: Ctx, analysis_id: int, text: str) -> Analysis:
+        """The reply you pasted from a copy-and-paste judge: checked and stored exactly like any judge result."""
+        a = self.store.get_analysis(analysis_id)
+        rnd = self.store.get_round_by_id(a.round_id)
+        if rnd.chat_id != ctx.chat.id:
+            raise CockpitError(f"comparison {analysis_id} belongs to a different chat")
+        if a.status != "waiting":
+            raise CockpitError(f"comparison {analysis_id} is {a.status}, not waiting for a pasted reply")
+        text = (text or "").strip()
+        if not text or text == a.prompt_text.strip():
+            raise CockpitError("that is the request, not the judge's reply - copy the reply and try again")
+        result: dict[str, Any] | None
+        status = "complete"
+        if a.kind == AnalysisKind.SYNTHESIS.value:
+            result = {"synthesis": text}
+        else:
+            obj = extract_json(text)
+            if obj is None:
+                result, status = None, "unparsed"
+            else:
+                result = normalize_result(AnalysisKind(a.kind), obj)
+                annotate_evidence(result, a.label_map, self.sources_for(self.completed_runs(rnd)))
+        self.store.update_analysis(analysis_id, raw_output=text, result=result, status=status)
+        return self.store.get_analysis(analysis_id)
+
     async def analyze(self, ctx: Ctx, kind: AnalysisKind, *, judge: str | None = None, round_seq: int | None = None,
                       blind: bool = True, allow_api: bool = False, sink: EventSink = _noop,
                       rng: random.Random | None = None) -> Analysis:
@@ -823,18 +907,15 @@ class Cockpit:
             raise CockpitError(
                 f"round {rnd.seq} has {len(runs)} completed response(s); {kind.value} needs at least {need}. "
                 "Responses from other rounds are never substituted - retry failed lanes or start a new round.")
-        judge_pid = self.config.resolve_provider(judge or self.config.judge)
+        judge_pid = self.config.resolve_provider(judge or self.judge_for(ctx))
         adapter = self.adapter(judge_pid)
-        if adapter.transport == "manual":
-            raise CockpitError(f"{judge_pid} is a one-click helper lane (you paste its answers), so it can't run as an "
-                               "automatic judge - pick another judge with --judge")
         cfg = adapter.config
         model = self.model_for(ctx.chat, judge_pid)
         lin = self.store.lineage(rnd.branch_id)
         prior = [r.prompt for r in lin if r.seq < rnd.seq][-5:]
         notes = None
         if kind == AnalysisKind.SYNTHESIS:
-            prev = [a for a in self.store.analyses_for_round(rnd.id) if a.result and a.kind != "synthesis"]
+            prev = [a for a in self.store.analyses_for_round(rnd.id) if a.result and a.kind != "synthesis" and a.status != "superseded"]
             if prev:
                 notes = {k: v for k, v in prev[-1].result.items() if not k.startswith("_")}  # type: ignore[union-attr]
         sources = self.sources_for(runs)
@@ -844,15 +925,33 @@ class Cockpit:
         request = ChatRequest(messages=[ChatMessage("user", packet.text)], model=model, max_tokens=cfg.max_tokens,
                               reasoning=self.effort_for(ctx.chat, judge_pid) if "reasoning_effort" in adapter.capabilities else None,
                               extra_body=cfg.extra_body, ephemeral=True)
+        base = dict(round_id=rnd.id, kind=kind.value, judge_provider=judge_pid, judge_model=model, blind=blind,
+                    label_map=packet.label_map, prompt_text=packet.text)
+        if adapter.transport == "manual":
+            # A copy-and-paste judge (Perplexity): the blind request goes to your clipboard and your browser;
+            # the comparison waits for the reply you paste back (`submit_judgment`). Nothing is automated.
+            h = adapter.handoff(packet.text, "new_thread")
+            a = self.store.save_analysis(**base, status="waiting", raw_output=None)
+            sink(CockpitEvent(EventType.NOTICE, f"judge:{judge_pid}", rnd.seq,
+                              f"{cfg.display_name} is judging by copy and paste: the request is "
+                              + ("on your clipboard" if h.copied else "saved for you") + (" and the site is open" if h.opened else "")))
+            if not h.copied:
+                saved = self.config.home / "handoff" / f"judge-{a.id}.md"
+                saved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(packet.text)
+            return a
         block = self._api_block(judge_pid, False, model, request.messages, allow_api)
         if block:
             raise CockpitError(f"judge {judge_pid} runs over the API: {block}")
+        block = await self._billing_block(adapter, cfg)
+        if block:
+            raise CockpitError(f"judge: {block}")
         label = f"judge:{judge_pid}"
         sink(CockpitEvent(EventType.JUDGE_STARTED, label, rnd.seq, kind.value,
                           {"model": model, "blind": blind, "responses": len(runs), "billing": cfg.billing.value}))
         t0 = time.monotonic()
-        base = dict(round_id=rnd.id, kind=kind.value, judge_provider=judge_pid, judge_model=model, blind=blind,
-                    label_map=packet.label_map, prompt_text=packet.text)
         try:
             col = await self._collect(
                 adapter, cfg, request, on_delta=lambda t: sink(CockpitEvent(EventType.JUDGE_DELTA, label, rnd.seq, t)),
@@ -904,7 +1003,7 @@ class Cockpit:
         else:
             rnd = self.round(ctx, round_seq)
         if disclosure != Disclosure.CUSTOM and analysis is None:
-            reusable = [a for a in self.store.analyses_for_round(rnd.id) if a.result and a.kind != "synthesis"]
+            reusable = [a for a in self.store.analyses_for_round(rnd.id) if a.result and a.kind != "synthesis" and a.status != "superseded"]
             analysis = reusable[-1] if reusable else await self.analyze(
                 ctx, AnalysisKind.ADJUDICATE, judge=judge, round_seq=rnd.seq, blind=blind, allow_api=allow_api, sink=sink)
         if disclosure != Disclosure.CUSTOM and (analysis is None or not analysis.result or analysis.kind == "synthesis"):

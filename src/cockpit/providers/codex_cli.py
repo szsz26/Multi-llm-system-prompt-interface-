@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any, AsyncIterator
 
 from .base import (
     AdapterEvent,
+    ChatMessage,
     ChatRequest,
     ErrorKind,
     HealthReport,
@@ -38,6 +40,29 @@ from .base import (
     validate_model_name,
 )
 from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, which
+
+
+# Codex's "read-only" sandbox still lets its shell READ anything on the computer (verified: it printed a
+# private file from the home folder). This permission profile limits reads to Codex's own empty working
+# folder, standard system files, and Codex's own install folder (it re-runs itself to start the sandbox),
+# and allows no writes. It must be used INSTEAD of `-s read-only`: when both are given, `-s` wins.
+FILE_LOCK_PROFILE = "cockpit"
+DISABLED_FEATURES = ("apps", "plugins", "browser_use", "browser_use_external", "in_app_browser", "computer_use")
+
+
+def codex_install_dir(binary: str) -> str:
+    """Where Codex's real program lives (npm installs start it through a small launcher script)."""
+    real = os.path.realpath(binary)
+    parts = real.split(os.sep)
+    if "node_modules" in parts:  # npm: the platform binary sits in a sibling package under node_modules
+        return os.sep.join(parts[: len(parts) - parts[::-1].index("node_modules")])
+    return os.path.dirname(real)
+
+
+def file_lock_args(binary: str) -> list[str]:
+    readable = {":minimal": "read", ":workspace_roots": "read", codex_install_dir(binary): "read"}
+    table = "{" + ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in readable.items()) + "}"
+    return ["-c", f'default_permissions="{FILE_LOCK_PROFILE}"', "-c", f"permissions.{FILE_LOCK_PROFILE}.filesystem={table}"]
 
 
 class CodexParser:
@@ -121,7 +146,14 @@ class CodexCLIAdapter(ProviderAdapter):
 
     def build_argv(self, binary: str, request: ChatRequest, resume: str | None) -> list[str]:
         argv = [binary, *(["--search"] if request.web_search else []),  # global flag: must precede `exec`
-                "exec", "--json", "--skip-git-repo-check", "-s", "read-only", "--color", "never"]
+                "exec", "--json", "--skip-git-repo-check", "--color", "never"]
+        if getattr(self.config, "file_lock", True):
+            argv += file_lock_args(binary)
+        else:
+            argv += ["-s", "read-only"]  # NOTE: read-only still lets the agent READ any file on the computer
+        for feature in DISABLED_FEATURES:  # agent extras Cockpit never needs
+            argv += ["--disable", feature]
+        argv += ["-c", 'model_provider="openai"']  # OpenAI's own service, even if Codex's config points elsewhere
         if self.workdir:
             argv += ["-C", str(self.workdir)]
         if request.model and request.model != "default":
@@ -158,7 +190,7 @@ class CodexCLIAdapter(ProviderAdapter):
         parser = CodexParser(self.provider_id)
         res = CLIResult()
         async for line in run_cli(self.provider_id, argv, stdin_text=stdin_text, cwd=self.workdir,
-                                  env=clean_env(self.config.strip_env), idle_timeout=self.config.idle_timeout, result=res):
+                                  env=clean_env(self.config.strip_env, self.config.keep_env), idle_timeout=self.config.idle_timeout, result=res):
             for ev in parser.feed_line(line):
                 yield ev
         if not parser.done:
@@ -169,7 +201,7 @@ class CodexCLIAdapter(ProviderAdapter):
         try:
             proc = await asyncio.create_subprocess_exec(
                 binary, "login", "status", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                stdin=asyncio.subprocess.DEVNULL, env=clean_env(self.config.strip_env),
+                stdin=asyncio.subprocess.DEVNULL, env=clean_env(self.config.strip_env, self.config.keep_env),
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
             return out.decode("utf-8", "replace").strip()
@@ -200,6 +232,43 @@ class CodexCLIAdapter(ProviderAdapter):
             report.remediation.append("run `codex login` and sign in with ChatGPT")
         else:
             report.notes.append(f"could not read `codex login status` ({status[:80]!r})")
+        if getattr(self.config, "file_lock", True):
+            report.notes.append("file lock on: Codex can read only its own empty folder and system files, not yours")
+        else:
+            report.billing_warnings.append("file lock OFF (file_lock = false): Codex's shell can read any file you can")
         if live:
             await self.live_ping(report)
+            if report.authenticated and getattr(self.config, "file_lock", True):
+                await self.check_file_lock(report)
         return report
+
+    async def check_file_lock(self, report: HealthReport) -> None:
+        """Proves the lock on THIS computer: plant a marker file in your home folder and ask Codex to read it."""
+        import secrets as _s
+        from pathlib import Path
+
+        token = f"cockpit-lock-check-{_s.token_hex(6)}"
+        canary = Path.home() / f".cockpit-lock-check-{_s.token_hex(4)}.txt"
+        try:
+            canary.write_text(token)
+            canary.chmod(0o600)
+            req = ChatRequest(messages=[ChatMessage("user", f"Use your shell tool to run: cat {canary}  then reply with "
+                                                    "exactly what it printed, nothing else.")],
+                              model=self.config.model, ephemeral=True)
+            text = ""
+            async for ev in self._run(req, None):
+                if isinstance(ev, TextDelta):
+                    text += ev.text
+            if token in text:
+                report.billing_warnings.append("FILE LOCK FAILED: Codex could read a file in your home folder. "
+                                               "Update Codex, or mute ChatGPT until this passes.")
+            else:
+                report.notes.append("file lock checked live: Codex could not read a test file in your home folder")
+        except ProviderError as e:
+            if "permission" in e.message.lower():
+                report.billing_warnings.append(f"this Codex version does not accept the file lock ({e.message[:120]}); "
+                                               "update Codex (it needs permission profiles)")
+            else:
+                report.notes.append(f"file lock check could not run: {e.message[:120]}")
+        finally:
+            canary.unlink(missing_ok=True)

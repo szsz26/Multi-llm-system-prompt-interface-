@@ -20,9 +20,13 @@ Type a prompt to send it to every active lane (each keeps its own context). Past
 lines sends them as ONE prompt. After each round Cockpit compares the answers and asks what each
 AI should get with your next message; nothing is sent until you confirm.
   /guide off|on               turn that after-round comparison + menu off or on
+  /judge [name]               show or set which AI compares the answers in this chat (Perplexity = copy-paste)
+  /compare off|on             turn the automatic AI comparison after each round off or on
   /read                       open the reader page: this chat formatted like a chat app, in your browser
   /reader off|on              read answers here in the terminal instead of on the reader page (or back)
   /saved                      open the folder with your saved chats (a readable copy after every round)
+  /search <words>             find past prompts, answers and comparisons in every project and chat
+  /backup   /backup list      back up your history now / list backups (a daily backup also happens by itself)
   /clear                      clean screen
   /chat use <topic>           start or switch to a separate conversation (saved as <topic>.md)
   /new <prompt>               fresh lane context (blast)
@@ -43,7 +47,7 @@ Ctrl-C interrupts the running round (nothing partial is added to any lane)."""
 
 SHORTCUTS = {"new": "blast", "synth": "synthesize", "q": "quit", "exit": "quit", "pause": "mute", "resume": "unmute",
              "session": "use"}
-NO_CHAT = {"doctor", "providers", "lanes", "projects", "project", "chats", "init", "api", "use", "chat"}
+NO_CHAT = {"doctor", "providers", "lanes", "projects", "project", "chats", "init", "api", "use", "chat", "search", "backup", "restore"}
 
 
 def _header(app: Any) -> Text:
@@ -82,6 +86,8 @@ def to_argv(line: str) -> list[str] | None:
     if cmd == "lane":
         provider, _, prompt = rest.strip().partition(" ")
         return ["lane", "prompt", provider, "--", prompt]
+    if cmd == "compare" and rest.strip() in ("on", "off"):
+        return ["auto-compare", rest.strip()]
     if cmd == "paste":
         return ["lane", "paste", *shlex.split(rest)]
     if cmd == "edit":

@@ -187,6 +187,22 @@ class ProviderAdapter(abc.ABC):
     def client_version(self) -> str | None:
         return None
 
+    async def billing_route(self) -> tuple[str, str]:
+        """How a run would be billed right now: ("subscription"|"api"|"signed_out"|"missing"|"unknown", detail).
+        Read from the client's own sign-in status; never guessed."""
+        if self.config.billing.value != "subscription":
+            return self.config.billing.value, "paid API" if self.config.billing.value == "api" else "demo"
+        rep = await self.health_check(live=False)
+        if rep.installed is False:
+            return "missing", "; ".join(rep.remediation) or "client not installed"
+        if rep.subscription_path:
+            return "subscription", "signed in with your plan"
+        if rep.subscription_path is False:
+            return "api", "; ".join(rep.billing_warnings) or "signed in with an API key"
+        if rep.authenticated is False:
+            return "signed_out", "; ".join(rep.remediation) or "not signed in"
+        return "unknown", "; ".join(n for n in rep.notes if "could not" in n) or "sign-in status not readable"
+
     def new_report(self) -> HealthReport:
         return HealthReport(
             self.provider_id, self.transport, self.config.model, billing=self.config.billing.value,

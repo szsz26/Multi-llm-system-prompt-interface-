@@ -502,6 +502,10 @@ class Store:
         version = int(self.get_meta("schema_version") or 1)
         if version > SCHEMA_VERSION:
             raise CockpitError(f"database schema v{version} is newer than this Cockpit (v{SCHEMA_VERSION}); upgrade Cockpit")
+        if version < SCHEMA_VERSION and str(self.path) != ":memory:":
+            from .backup import snapshot
+
+            snapshot(self.db, self.path, "pre-upgrade")  # upgrades are one-way: keep the old database first
         while version < SCHEMA_VERSION:
             version += 1
             self.db.execute("PRAGMA foreign_keys = OFF")
@@ -513,6 +517,74 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    # --- search ---------------------------------------------------------
+
+    _FTS = ("CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(body, kind UNINDEXED, chat_id UNINDEXED, "
+            "round_id UNINDEXED, provider UNINDEXED, tokenize='unicode61 remove_diacritics 2')")
+
+    def _fts(self) -> bool:
+        try:
+            self.db.execute(self._FTS)
+            return True
+        except sqlite3.OperationalError:  # SQLite built without FTS5: fall back to a plain scan
+            return False
+
+    def _search_fingerprint(self) -> str:
+        return str(self.db.execute(
+            "SELECT (SELECT COALESCE(MAX(id),0)||'/'||COUNT(*) FROM rounds)||':'||"
+            "(SELECT COALESCE(MAX(id),0)||'/'||COUNT(*) FROM attempts WHERE status='complete')||':'||"
+            "(SELECT COALESCE(MAX(id),0)||'/'||COUNT(*) FROM analyses WHERE result_json IS NOT NULL)").fetchone()[0])
+
+    def _refresh_search(self) -> None:
+        fp = self._search_fingerprint()
+        if self.get_meta("search_fingerprint") == fp:
+            return
+        with self.tx() as db:
+            db.execute("DELETE FROM search_fts")
+            db.execute("INSERT INTO search_fts(body, kind, chat_id, round_id, provider) "
+                       "SELECT prompt, 'prompt', chat_id, id, NULL FROM rounds")
+            db.execute("INSERT INTO search_fts(body, kind, chat_id, round_id, provider) "
+                       "SELECT a.output_text, 'answer', r.chat_id, r.id, ru.provider FROM attempts a "
+                       "JOIN runs ru ON a.run_id = ru.id JOIN rounds r ON ru.round_id = r.id "
+                       "WHERE a.status = 'complete' AND a.output_text IS NOT NULL")
+            db.execute("INSERT INTO search_fts(body, kind, chat_id, round_id, provider) "
+                       "SELECT COALESCE(json_extract(an.result_json, '$.summary'), json_extract(an.result_json, '$.synthesis'), "
+                       "an.result_json), 'comparison', r.chat_id, r.id, an.judge_provider FROM analyses an "
+                       "JOIN rounds r ON an.round_id = r.id WHERE an.result_json IS NOT NULL")
+            db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('search_fingerprint', ?)", (fp,))
+
+    def search(self, query: str, limit: int = 20, chat_id: int | None = None) -> list[dict[str, Any]]:
+        """Find past prompts, answers and comparisons across every project and chat (best matches first)."""
+        import re as _re
+
+        terms = _re.findall(r"\w[\w.'-]*", query or "")
+        if not terms:
+            return []
+        if self._fts():
+            self._refresh_search()
+            match = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+            sql = ("SELECT kind, chat_id, round_id, provider, snippet(search_fts, 0, '[', ']', ' … ', 16) AS snip "
+                   "FROM search_fts WHERE search_fts MATCH ?" + (" AND chat_id = ?" if chat_id else "")
+                   + " ORDER BY bm25(search_fts) LIMIT ?")
+            rows = self.db.execute(sql, (match, *( [chat_id] if chat_id else []), limit)).fetchall()
+        else:
+            like = " AND ".join(["body LIKE ?"] * len(terms))
+            sql = ("SELECT * FROM (SELECT prompt AS body, 'prompt' AS kind, chat_id, id AS round_id, NULL AS provider FROM rounds "
+                   "UNION ALL SELECT a.output_text, 'answer', r.chat_id, r.id, ru.provider FROM attempts a "
+                   "JOIN runs ru ON a.run_id = ru.id JOIN rounds r ON ru.round_id = r.id WHERE a.status = 'complete') "
+                   f"WHERE {like}" + (" AND chat_id = ?" if chat_id else "") + " LIMIT ?")
+            rows = [dict(r, snip=(r["body"] or "")[:200]) for r in self.db.execute(
+                sql, (*[f"%{t}%" for t in terms], *([chat_id] if chat_id else []), limit)).fetchall()]
+        out = []
+        for r in rows:
+            meta = self.db.execute("SELECT c.name AS chat, p.name AS project, rd.seq AS seq FROM rounds rd "
+                                   "JOIN chats c ON rd.chat_id = c.id JOIN projects p ON c.project_id = p.id "
+                                   "WHERE rd.id = ?", (r["round_id"],)).fetchone()
+            if meta:
+                out.append({"project": meta["project"], "chat": meta["chat"], "round": meta["seq"], "kind": r["kind"],
+                            "provider": r["provider"], "snippet": " ".join(str(r["snip"] or "").split())})
+        return out
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -851,6 +923,11 @@ class Store:
              f.get("input_tokens"), f.get("output_tokens"), f.get("cost_usd"), f.get("latency_ms"), now_iso()),
         )
         return self.get_analysis(int(cur.lastrowid))  # type: ignore[arg-type]
+
+    def update_analysis(self, analysis_id: int, *, raw_output: str | None, result: dict[str, Any] | None,
+                        status: str) -> None:
+        self.db.execute("UPDATE analyses SET raw_output = ?, result_json = ?, status = ? WHERE id = ?",
+                        (raw_output, json.dumps(result) if result is not None else None, status, analysis_id))
 
     def get_analysis(self, analysis_id: int) -> Analysis:
         row = self._one("SELECT * FROM analyses WHERE id = ?", analysis_id)

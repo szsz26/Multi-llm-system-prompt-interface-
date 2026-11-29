@@ -22,6 +22,7 @@ def test_defaults_gemini_off_perplexity_helper(tmp_path):
 
 def test_handoff_copies_exact_prompt_and_opens_browser(harness):
     h = harness(providers=["claude", "perplexity"], manual_lanes=["perplexity"])
+    h.engine.config.chat_style = None  # with no shared instruction, the question goes exactly as typed
     res = h.send("Best on-ramps for Bolivia?", fresh=True)
     r = pplx(res)
     assert r.status == RunStatus.WAITING and h.run_of(res, "claude").status == RunStatus.COMPLETE
@@ -51,8 +52,6 @@ def test_pasted_answer_lands_in_right_round_and_lane_only(harness):
 def test_pasted_answer_joins_comparison_and_judging(harness):
     h = harness(providers=["claude", "openai", "perplexity"], manual_lanes=["perplexity"])
     h.send("Q", fresh=True)
-    with pytest.raises(CockpitError, match="can't run as an automatic judge"):
-        h.run(h.engine.analyze(h.refresh(), AnalysisKind.COMPARE, judge="perplexity"))
     a = h.run(h.engine.analyze(h.ctx, AnalysisKind.COMPARE, judge="claude"))
     assert "perplexity" not in {v["provider"] for v in a.label_map.values()}  # waiting answer is never compared
     h.engine.submit_manual(h.ctx, "perplexity", "Answer with source https://example.com/a")
@@ -90,7 +89,7 @@ def test_no_clipboard_saves_prompt_to_private_file(harness):
     h = harness(providers=["claude", "perplexity"], manual_lanes=["perplexity"])
     r = pplx(h.send("Question without clipboard", fresh=True))
     saved = r.meta["handoff"]["saved_to"]
-    assert saved and open(saved).read() == "Question without clipboard"
+    assert saved and open(saved).read().endswith("\n\nQuestion without clipboard")
     assert stat.S_IMODE(os.stat(saved).st_mode) == 0o600
 
 
@@ -111,3 +110,49 @@ def test_only_excludes_manual_lane_cleanly(harness):
     h = harness(providers=["claude", "perplexity"], manual_lanes=["perplexity"])
     r = pplx(h.send("Q", fresh=True, selection=Selection(only=["claude"])))
     assert r.status == RunStatus.SKIPPED and FAKE_IO.copied == []
+
+
+def test_shared_instruction_reaches_perplexity_once_per_web_chat(harness):
+    from cockpit.config import DEFAULT_CHAT_STYLE
+
+    h = harness(providers=["claude", "perplexity"], manual_lanes=["perplexity"])
+    h.send("Q1", fresh=True)
+    first = FAKE_IO.copied[-1]
+    assert first.startswith("[Instructions from Cockpit, sent the same to every AI]") and DEFAULT_CHAT_STYLE in first
+    assert first.endswith("\n\nQ1") and FAKE_IO.opened[-1].startswith("https://www.perplexity.ai/")
+    h.engine.submit_manual(h.ctx, "perplexity", "Perplexity answer")
+    h.send("Q2")
+    assert FAKE_IO.copied[-1] == "Q2"  # same web chat: it already has the instruction
+
+
+def test_perplexity_can_judge_by_copy_and_paste(harness):
+    import json
+
+    h = harness(providers=["claude", "openai", "perplexity"], manual_lanes=["perplexity"])
+    h.send("Q", fresh=True)
+    a = h.run(h.engine.analyze(h.refresh(), AnalysisKind.ADJUDICATE, judge="perplexity"))
+    assert a.status == "waiting" and FAKE_IO.copied[-1] == a.prompt_text  # the exact blind request, nothing else
+    assert "<<cockpit-task:adjudicate>>" in a.prompt_text and "Claude" not in a.prompt_text
+    with pytest.raises(CockpitError, match="the request, not the judge's reply"):
+        h.engine.submit_judgment(h.refresh(), a.id, a.prompt_text)
+    labels = list(a.label_map)
+    reply = "Here you go:\n```json\n" + json.dumps({
+        "summary": "They agree.", "agreements": [{"point": "P", "responses": labels, "why": "w"}],
+        "challenge": {"current_consensus": "P", "strongest_case_against": "not P", "what_would_falsify": "x"}}) + "\n```"
+    done = h.engine.submit_judgment(h.refresh(), a.id, reply)
+    assert done.status == "complete" and done.result["summary"] == "They agree." and done.raw_output == reply
+    assert done.result["agreements"][0]["_evidence"]  # same evidence checks as any judge
+    with pytest.raises(CockpitError, match="not waiting"):
+        h.engine.submit_judgment(h.refresh(), a.id, reply)
+    assert all(not r.messages or "cockpit-task" not in r.messages[-1].content for r in h.calls("claude"))
+
+
+def test_judge_can_be_set_per_chat(harness):
+    h = harness(providers=["claude", "openai"])
+    h.send("Q", fresh=True)
+    assert h.engine.judge_for(h.refresh()) == "claude"
+    h.engine.set_judge(h.refresh(), "chatgpt" if "chatgpt" in h.engine.config.providers["openai"].aliases else "openai")
+    a = h.run(h.engine.analyze(h.refresh(), AnalysisKind.ADJUDICATE))
+    assert a.judge_provider == "openai"
+    other = h.chat("other")
+    assert h.engine.judge_for(other) == "claude"  # per chat
