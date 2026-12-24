@@ -904,19 +904,21 @@ class Cockpit:
         name = lambda p: self.config.providers[p].display_name if p in self.config.providers else p  # noqa: E731
         notes: list[str] = []
         for src, who in rep.shared:
-            notes.append(f"{', '.join(map(name, who))} all cite {src}: one underlying source, not {len(who)} confirmations.")
+            notes.append(f"{', '.join(map(name, who))} all rely on the same source ({src}), so that is one "
+                         f"confirmation, not {len(who)}.")
         if rep.uncited and len(done) > 1:
-            notes.append(f"No sources cited by: {', '.join(map(name, rep.uncited))}.")
+            notes.append(f"No sources given by: {', '.join(map(name, rep.uncited))}.")
         absent = [f"{name(r.provider)} ({r.skip_reason or r.status.value})" for r in runs if r.status != RunStatus.COMPLETE]
         if absent:
-            notes.append("Not compared (never substituted from other rounds): " + ", ".join(absent) + ".")
+            notes.append("Didn't answer this round, so not compared: " + ", ".join(absent) + ".")
         if len(done) < 2:
-            notes.append(f"Only {len(done)} completed response(s): nothing to compare yet.")
+            notes.append("No AI answered this round." if not done else "Only one AI answered, so there's nothing to compare yet.")
         return {"round": rnd, "runs": runs, "sources": rep, "notes": notes}
 
     def judge_for(self, ctx: Ctx) -> str:
-        """This chat's judge (set with /judge), else the default from config.toml."""
-        return self.store.get_meta(f"judge:{ctx.chat.id}") or self.config.judge
+        """This chat's judge (/judge), else your default judge (/judge X --default), else config.toml's."""
+        return (self.store.get_meta(f"judge:{ctx.chat.id}") or self.store.get_meta("default_judge")
+                or self.config.judge)
 
     def set_judge(self, ctx: Ctx, pid: str) -> str:
         pid = self.config.resolve_provider(pid)
@@ -956,8 +958,8 @@ class Cockpit:
         need = max(2, self.config.min_responses_for_analysis)
         if len(runs) < need:
             raise CockpitError(
-                f"round {rnd.seq} has {len(runs)} completed response(s); {kind.value} needs at least {need}. "
-                "Responses from other rounds are never substituted - retry failed lanes or start a new round.")
+                f"round {rnd.seq} has {len(runs)} answer(s); comparing needs at least {need}. "
+                "Answers from other rounds are never mixed in: retry the AIs that failed (`cockpit retry`) or ask again.")
         judge_pid = self.config.resolve_provider(judge or self.judge_for(ctx))
         adapter = self.adapter(judge_pid)
         cfg = adapter.config

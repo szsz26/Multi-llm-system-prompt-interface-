@@ -203,7 +203,7 @@ class CodexCLIAdapter(ProviderAdapter):
     async def _run(self, request: ChatRequest, resume: str | None) -> AsyncIterator[AdapterEvent]:
         binary = self.binary()
         if not binary:
-            raise ProviderError(ErrorKind.NOT_INSTALLED, f"{self.provider_id}: `codex` CLI not found (npm i -g @openai/codex)")
+            raise ProviderError(ErrorKind.NOT_INSTALLED, f"{self.provider_id}: OpenAI's Codex app isn't installed (`brew install --cask codex`)")
         await self.load_features(binary)
         argv = self.build_argv(binary, request, resume)
         stdin_text = request.messages[-1].content if resume else render_replay(request.messages)
@@ -232,7 +232,8 @@ class CodexCLIAdapter(ProviderAdapter):
         binary = self.binary()
         report.installed = bool(binary)
         if not binary:
-            report.remediation.append("install the Codex CLI (`npm i -g @openai/codex`), then `codex login` with your ChatGPT account")
+            report.remediation.append("install OpenAI's Codex app (`brew install --cask codex`, or see the README), "
+                                      "then `codex login` with your ChatGPT account")
             return report
         self._version = await cli_version(binary)
         report.notes.append(f"client: {self._version or 'unknown version'}")

@@ -62,7 +62,7 @@ def demo_reply(provider: str, request: ChatRequest) -> str:
         f"1. My core view ({style}): {view}.\n"
         f"2. Key assumption: the base case holds for the next 12-18 months.\n"
         f"3. What would change my mind: evidence contradicting point 1.\n\n"
-        "This is fake output from demo mode; configure API keys and drop `--demo` for real models."
+        "This is fake output from demo mode; sign in to each AI's app and drop `--demo` for real answers."
     )
 
 

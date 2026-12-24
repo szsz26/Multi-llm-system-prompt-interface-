@@ -169,3 +169,17 @@ def test_unsafe_drawings_are_cleaned_or_shown_as_code(tmp_path):
         assert bad not in clean
     assert clean_svg('<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"/>') is None
     assert clean_svg("<div>not svg</div>") is None
+
+
+def test_word_by_word_comparison_offered_when_two_ais_answered(harness, tmp_path):
+    h = harness(providers=["claude", "openai"])
+    h.send("Q", fresh=True)
+    html = build_reader(SimpleNamespace(store=h.store, config=h.engine.config), h.refresh(), tmp_path, "c1").read_text()
+    assert 'class="wdiff"' in html and "Compare two answers word by word" in html
+    assert '<option value="r1-claude">Claude</option>' in html and 'value="r1-openai" selected' in html
+    from cockpit.engine import Selection
+
+    solo = h.chat("solo")
+    h.send("Q", ctx=solo, fresh=True, selection=Selection(only=["claude"]))
+    assert 'class="wdiff"' not in build_reader(SimpleNamespace(store=h.store, config=h.engine.config),
+                                               h.engine.refresh(solo), tmp_path / "b", "solo").read_text()

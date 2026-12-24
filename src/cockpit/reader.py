@@ -509,12 +509,24 @@ def build_reader(app: Any, ctx: Any, root: Path, name: str) -> Path:
                 jump.insert(0, f'<a href="#r{rnd.seq}-glance" class="jg">At a glance</a>')
         gist = " ".join((rnd.prompt or "").split())
         branch = branches.get(rnd.branch_id, "")
+        done = [r for r in runs if r.status == RunStatus.COMPLETE]
+        diff = ""
+        if len(done) >= 2:  # pick any two answers and see exactly what one says that the other doesn't
+            opts = "".join(f'<option value="r{rnd.seq}-{esc(r.provider)}">{esc(disp(r.provider))}</option>' for r in done)
+            opts_b = "".join(f'<option value="r{rnd.seq}-{esc(r.provider)}"{" selected" if i == 1 else ""}>'
+                             f'{esc(disp(r.provider))}</option>' for i, r in enumerate(done))
+            diff = ('<details class="wdiff"><summary>Compare two answers word by word</summary>'
+                    f'<div class="wdiff-ctl"><select data-diff="a">{opts}</select> <span>and</span> '
+                    f'<select data-diff="b">{opts_b}</select> <button type="button" data-diff-go>Show differences</button>'
+                    '<span class="wdiff-key"><del>only in the first</del> <ins>only in the second</ins></span></div>'
+                    '<div class="wdiff-out prose"></div></details>')
         sections.append(
             f'<details class="round" id="round-{rnd.seq}"{" open" if last else ""}>'
             f'<summary><span class="rn">Round {rnd.seq}</span><span class="rq">{esc(gist[:110] + ("…" if len(gist) > 110 else ""))}</span>'
             + (f'<span class="rb">branch {esc(branch)}</span>' if branch and branch != "main" else "") + "</summary>"
             f'<div class="you"><div class="you-l">You</div><div class="you-t">{esc(rnd.prompt or "")}</div></div>'
             + (f'<div id="r{rnd.seq}-glance">{glance}</div>' if glance else "")
+            + diff
             + f'<div class="answers">{answers or "<p class=note>No answers in this round.</p>"}</div></details>')
     body = "".join(sections) or '<p class="note">No rounds yet. Ask something in Cockpit and this page will fill in.</p>'
     version = hashlib.sha256(body.encode()).hexdigest()[:16]
@@ -607,6 +619,15 @@ body.side .answers{display:grid;grid-template-columns:repeat(auto-fit,minmax(430
 .prose img{max-width:100%;height:auto;border-radius:10px;margin:.4em 0}
 .prose code{font:.85em var(--mono);background:var(--soft);padding:.12em .38em;border-radius:5px}
 .noimg{color:var(--muted);font-style:italic}
+.wdiff{background:var(--card);border:1px solid var(--rule);border-radius:14px;padding:12px 20px;margin-bottom:22px}
+.wdiff>summary{cursor:pointer;font-weight:600}
+.wdiff-ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0}
+.wdiff-ctl select{font:inherit;font-size:14px;padding:4px 8px;border-radius:8px;border:1px solid var(--rule);background:var(--card);color:var(--fg)}
+.wdiff-key{font-size:13px;color:var(--muted);margin-left:auto}
+.wdiff-out{white-space:pre-wrap;font-size:16.5px;line-height:1.75;max-height:70vh;overflow:auto}
+.wdiff-out .same{color:var(--muted)}
+del{background:var(--redbg);color:var(--red);text-decoration:line-through;text-decoration-thickness:1px;border-radius:3px;padding:0 1px}
+ins{background:var(--okbg);color:var(--ok);text-decoration:none;border-radius:3px;padding:0 1px}
 .ximg{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;margin:.2em 0;font-family:var(--sans)}
 .ximg-host{font-size:12.5px;color:var(--muted)}
 .tablewrap{overflow-x:auto;margin:0 0 1.1em;border:1px solid var(--rule);border-radius:10px}
@@ -710,6 +731,34 @@ _JS = r"""
     set(ss,'seen:'+KEY,String(n));
   });
   // The page reloads itself when Cockpit has saved a newer version (after each round).
+  // Word-by-word comparison of two answers (runs only on your click; text is inserted as text, never as HTML).
+  function words(t){return t.match(/\s+|[^\s]+/g)||[]}
+  function lcs(a,b,eq){var n=a.length,m=b.length,i,j,row=[],dp=[];
+    for(i=0;i<=n;i++){dp.push(new Uint16Array(m+1))}
+    for(i=n-1;i>=0;i--)for(j=m-1;j>=0;j--)dp[i][j]=eq(a[i],b[j])?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+    var out=[];i=0;j=0;
+    while(i<n&&j<m){if(eq(a[i],b[j])){out.push(['=',a[i]]);i++;j++}else if(dp[i+1][j]>=dp[i][j+1]){out.push(['-',a[i++]])}else{out.push(['+',b[j++]])}}
+    while(i<n)out.push(['-',a[i++]]);while(j<m)out.push(['+',b[j++]]);return out}
+  function sentences(t){return t.match(/[^.!?\n]+[.!?]*\s*|\n+/g)||[]}
+  function norm(s){return s.toLowerCase().replace(/[*_#`>|]/g,'').replace(/\s+/g,' ').trim()}
+  function diffTexts(a,b){
+    var sa=sentences(a),sb=sentences(b),out=[];
+    var big=sa.length*sb.length>4e6;
+    var ops=big?[['-',a],['+',b]]:lcs(sa,sb,function(x,y){return norm(x)===norm(y)});
+    for(var k=0;k<ops.length;k++){
+      if(ops[k][0]==='-'&&ops[k+1]&&ops[k+1][0]==='+'){  // a changed sentence: show the changed words
+        var wa=words(ops[k][1]),wb=words(ops[k+1][1]);
+        if(wa.length*wb.length<=250000){lcs(wa,wb,function(x,y){return x===y}).forEach(function(o){out.push(o)});k++;continue}}
+      out.push(ops[k])}
+    return out}
+  function showDiff(box){
+    var a=document.getElementById(box.querySelector('[data-diff=a]').value),b=document.getElementById(box.querySelector('[data-diff=b]').value);
+    var res=box.querySelector('.wdiff-out');res.textContent='';
+    if(!a||!b||a===b){res.textContent='Pick two different answers.';return}
+    diffTexts(a.querySelector('textarea.raw').value,b.querySelector('textarea.raw').value).forEach(function(o){
+      var el=document.createElement(o[0]==='='?'span':o[0]==='-'?'del':'ins');if(o[0]==='=')el.className='same';
+      el.textContent=o[1];res.appendChild(el)})}
+  document.addEventListener('click',function(e){var b=e.target.closest('[data-diff-go]');if(b)showDiff(b.closest('.wdiff'))});
   window.__cockpitSaved=function(v){if(v!==V){set(ss,'y:'+KEY,String(window.scrollY));location.reload()}};
   function check(){if(document.hidden||document.querySelector('.artifact.big'))return;
     var s=document.createElement('script');s.nonce=NONCE;s.src=B.dataset.vfile+'?t='+Date.now();

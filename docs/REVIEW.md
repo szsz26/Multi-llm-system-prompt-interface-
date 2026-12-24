@@ -1,4 +1,5 @@
 # Architecture review of the "Overnight Build" spec (v2)
+> **Note (v0.6.2):** this is the original review of the Grok-bot spec, written at v0.3. Where it differs from today's behaviour, the current state is in [STATUS.md](STATUS.md) and the [changelog](../CHANGELOG.md). Lines that were simply wrong have been corrected below.
 
 Status legend: **built** = implemented and covered by automated tests · **verified live** = also exercised against the real vendor tool in development · **deferred** = designed for, not built.
 
@@ -20,24 +21,24 @@ Lane isolation as the foundation. Cockpit owning the canonical transcript. Round
 | Spec item | Change and reason |
 |---|---|
 | "Official subscription-backed programmable interface" for OpenAI | The only one is Codex (a coding agent). It is used, labelled `transport=codex`, and documented as not equal to ChatGPT. The default model is `default`, so Codex picks and reports its current one. On 0.167 that was `gpt-6.1-sol`, not the `gpt-5.5` I first assumed. |
-| Gemini via "current Google CLI" | Antigravity (`agy`) replaced Gemini CLI for AI Pro/Ultra in June 2026. The preset ships as **unverified**: its flags come from public docs, it was not installed here, and `doctor` says so. |
+| Gemini via "current Google CLI" | v0.3 used Antigravity (`agy`), which the user couldn't install. Since v0.6.2 the preset is Google's Gemini CLI (`gemini`, still published; flags and JSON output checked against 0.74.1), signed in with "Sign in with Google", so no API key is used. It stays **unverified** until it has been run with a real Google sign-in, and `doctor` says so. |
 | Grok CLI | The Grok Build preset (`grok -p ... --output-format json`, `--resume`) is **unverified** for the same reason. The generic `command` transport means you can fix flags in config with no code change. |
 | Bounded automatic retry | Exactly one visible retry, **only** for network/server errors before any output. Never for rate limits, because that would burn subscription allowance. |
 | Stop one lane | Built two ways. In-process cancellation, plus `cockpit stop gemini` from another terminal: it writes a stop request the running round polls, and only that lane's process is killed. |
-| Comparison every round | A **free local comparison** runs automatically after every round: status, models, sources, shared-source warnings, and which lanes were not compared and why. AI comparison/adjudication is explicit (`compare --analyze`, `adjudicate`), so allowance isn't spent invisibly. |
+| Comparison every round | A **free local comparison** runs automatically after every round: status, models, sources, shared-source warnings, and which lanes were not compared and why. In the interactive shell a blind AI comparison also runs automatically after each round (the user chose this; it uses subscription allowance, never paid API). `/compare auto off` turns it off; from the command line it stays explicit (`adjudicate`). |
 | Hard monthly API limit | Enforced strictly. An API run is refused unless the cost is knowable (a `[pricing]` entry exists, or the provider reports cost itself, like Perplexity). An unknown price would make the "hard" limit fake. |
 | Retry vs. rerun after the lane moved on | Refused with a pointer to `cockpit edit N`. Re-answering an old round in place would silently rewrite history the lane has already built on. |
 
 ## 4. Minimal install requirements (Mac)
 
-**Required:** Python 3.11+, git, this repository (`pip install -e .`, which pulls only `httpx` and `rich`). SQLite ships with Python.
+**Required:** uv (it brings the right Python) and the one-line `uv tool install` in the README. Dependencies: `httpx`, `rich` and `markdown-it-py`. SQLite ships with Python.
 
 **Per lane, only if you use that lane:**
 - **Claude:** the Claude Code CLI, signed in with your Claude subscription (`claude`, then `/login`).
 - **OpenAI:** the Codex CLI (`npm i -g @openai/codex`, which needs Node.js), then `codex login` with ChatGPT.
 - **Grok:** Grok Build (`curl -fsSL https://x.ai/cli/install.sh | bash`), signed in with SuperGrok.
-- **Gemini:** Google Antigravity CLI (`agy`), signed in with Google AI Pro/Ultra.
-- **Perplexity:** an API key, only if you approve paid API use.
+- **Gemini:** Google's Gemini CLI (`gemini`), with "Sign in with Google". Off by default.
+- **Perplexity:** nothing; Cockpit opens it in your browser and you paste the answer back. (A paid Sonar API lane exists, off unless you approve it.)
 
 **Not required:** Docker, Redis, Postgres, Nginx, any queue, a vector DB, Playwright, a Node server, Obsidian or MCP servers.
 
@@ -47,11 +48,11 @@ Lane isolation as the foundation. Cockpit owning the canonical transcript. Round
 |---|---|---|---|---|---|---|
 | Claude | Claude Code CLI `-p --output-format stream-json` | subscription (auth verified via `claude auth status`) | tokens | `--resume`, only when in sync | `--effort` | **verified live** |
 | OpenAI | Codex CLI `exec --json` | ChatGPT plan (`codex login status`) | per message | `exec resume <id>` | `model_reasoning_effort` | event format **verified** on 0.167; sign-in not possible here |
-| Gemini (off by default) | `agy -p` (command transport) | Google AI plan | chunks | none (transcript replay) | none | **unverified preset** |
+| Gemini (off by default) | `gemini -p "" -o json` (command transport, prompt on stdin) | Google sign-in | chunks | none (transcript replay) | none | **unverified preset** |
 | Grok | Grok Build CLI `--output-format streaming-json`, prompt via private file | SuperGrok / grok.com (checked via `grok models`) | tokens | `--resume <sessionId>` | `--reasoning-effort` | **verified live** (1.0.77); runs server-side X searches regardless of flags, which are recorded per run |
 | Perplexity | **one-click helper** (`manual`): you run it in your own browser and Cockpit copies the question and collects the answer | your Pro plan | n/a | your web thread (kept in sync; history replayed if not) | n/a | built and tested (fake clipboard and browser); paste path verified |
 | Perplexity (alt.) | Sonar API | **paid API, opt-in** | tokens | n/a | `reasoning_effort` | built (mocked). Check first: Perplexity has been moving to its "Agent API" |
-| any lane | `--via api` on retry/rerun, or `transport = "api"` | paid API, opt-in | tokens | n/a | where supported | built (mocked) |
+| any lane | `--via-api` on retry/rerun, or `transport = "api"` | paid API, opt-in | tokens | n/a | where supported | built (mocked) |
 
 ### Web search (v0.3.1)
 
@@ -148,14 +149,14 @@ How the other spec operations map:
 2. **Which use your subscription:** Claude Code, Codex, Grok Build and Antigravity — when signed in with the plan account, not an API key. `doctor` checks this for Claude and Codex.
 3. **Which can't:** Perplexity.
 4. **Mac installs:** see §4.
-5. **Eliminated dependencies:** everything except `httpx` and `rich`.
+5. **Eliminated dependencies:** everything except `httpx`, `rich` and `markdown-it-py`.
 6. **One process?** Yes. A second terminal can still `cockpit stop`.
 7. **Native sessions vs. canonical history:** native sessions are a cache, used only when in sync. Cockpit's tree is the truth.
 8. **Branching without native fork:** reconstruct lane heads from lineage and replay the transcript into a fresh native session.
 9. **Stop per provider:** cancel that lane's task, which kills its subprocess or closes its HTTP stream. Works across processes via `stop_requests`.
 10. **No unapproved spend:** API is off by default; a hard monthly limit and per-run approval are required; a price must be known; a failure never falls back to the API (tested).
 11. **False consensus:** see §9.
-12. **Smallest proof of the v1 success test:** this build. Claude, ChatGPT and Grok live, plus fakes for the full loop; 130 tests.
+12. **Smallest proof of the v1 success test:** this build. Claude, ChatGPT and Grok live, plus fakes for the full loop; 181 tests.
 13. **Deferred features:** see §10–11.
 14. **Browser automation:** not built. It would violate most providers' terms or trip anti-bot systems, breaks on UI changes, and needs credential handling Cockpit deliberately avoids.
 15. **Expensive to reverse:** letting vendors own history, a linear message schema, or auto-falling-back to paid APIs. All avoided.

@@ -52,7 +52,7 @@ def test_analysis_needs_two_completed_responses(harness):
     h = harness(providers=["claude", "openai"])
     h.send("one", fresh=True)
     h.send("two", selection=Selection(only=["claude"]))
-    with pytest.raises(CockpitError, match="never substituted"):
+    with pytest.raises(CockpitError, match="never mixed in"):
         h.run(h.engine.analyze(h.refresh(), AnalysisKind.COMPARE, judge="claude"))
     assert h.run(h.engine.analyze(h.ctx, AnalysisKind.COMPARE, judge="claude", round_seq=1)).status == "complete"
 

@@ -12,6 +12,7 @@ import os
 import stat
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -302,27 +303,43 @@ def test_failed_run_stops_resuming_the_vendor_session(env, monkeypatch):
     assert next(r for r in res.runs if r.provider == "claude").status == RunStatus.COMPLETE
 
 
-def test_gemini_generic_cli_gets_the_same_visible_instruction(tmp_path, monkeypatch):
-    from cockpit.config import DEFAULT_CHAT_STYLE
-
+def _fake_gemini(tmp_path, monkeypatch, auth="oauth-personal"):
     bindir = tmp_path / "bin"
-    bindir.mkdir()
-    agy = bindir / "agy"
-    agy.write_text(f"#!{sys.executable}\nimport sys, json\nopen({str(tmp_path / 'agy.json')!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-                   "print('Gemini answer')\n")
-    agy.chmod(0o755)
+    bindir.mkdir(exist_ok=True)
+    g = bindir / "gemini"
+    g.write_text(f"#!{sys.executable}\nimport sys, json\n"
+                 "if sys.argv[1:] == ['--version']:\n    print('0.74.1'); sys.exit(0)\n"
+                 f"open({str(tmp_path / 'gemini.json')!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n"
+                 "print(json.dumps({'session_id': 'g1', 'response': 'Gemini answer', 'stats': {}}, indent=2))\n")
+    g.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    settings = Path(os.environ["HOME"]) / ".gemini" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"security": {"auth": {"selectedType": auth}}}))
     config = load_config(home=tmp_path)
     config.providers = {"gemini": config.providers["gemini"]}
     config.providers["gemini"].enabled_by_default = True
-    config.providers["gemini"].billing_check = False  # unverified preset: no readable sign-in status
-    engine = Cockpit(config, Store(tmp_path / "db.sqlite"))
+    return Cockpit(config, Store(tmp_path / "db.sqlite"))
+
+
+def test_gemini_uses_googles_cli_with_the_same_visible_instruction(tmp_path, monkeypatch):
+    from cockpit.config import DEFAULT_CHAT_STYLE
+
+    engine = _fake_gemini(tmp_path, monkeypatch)
     res = asyncio.run(engine.send(engine.ctx("p", "c"), "What is 2+2?", fresh=True))
     assert res.runs[0].status == RunStatus.COMPLETE, res.runs[0].error_message
-    prompt = json.loads((tmp_path / "agy.json").read_text())[1]
-    assert prompt.startswith("[Instructions from Cockpit, sent the same to every AI]")
-    assert DEFAULT_CHAT_STYLE in prompt and prompt.endswith("\n\nWhat is 2+2?")
+    assert res.runs[0].output_text == "Gemini answer"
+    call = json.loads((tmp_path / "gemini.json").read_text())
+    assert call["argv"][:4] == ["-p", "", "-o", "json"] and "--approval-mode" in call["argv"]  # read-only, headless
+    assert call["stdin"].startswith("[Instructions from Cockpit, sent the same to every AI]")  # never on the command line
+    assert DEFAULT_CHAT_STYLE in call["stdin"] and call["stdin"].endswith("\n\nWhat is 2+2?")
 
+
+def test_gemini_set_to_an_api_key_is_blocked(tmp_path, monkeypatch):
+    engine = _fake_gemini(tmp_path, monkeypatch, auth="gemini-api-key")
+    res = asyncio.run(engine.send(engine.ctx("p", "c"), "q", fresh=True))
+    assert res.runs[0].status == RunStatus.NEEDS_REAUTH and "bill" in res.runs[0].error_message
+    assert not (tmp_path / "gemini.json").exists()  # never started
 
 def test_stop_ends_the_launcher_and_everything_it_started(tmp_path):
     """npm installs Codex as a small launcher that starts the real program: stopping must end both."""

@@ -103,7 +103,7 @@ def test_shared_source_majority_is_not_treated_as_truth(harness):
                                              if "<<cockpit-task" in r.messages[-1].content else orig)
     h.send("What is Acme's revenue?", fresh=True)
     lc = h.engine.local_compare(h.refresh())
-    assert any("one underlying source, not 3 confirmations" in n for n in lc["notes"])
+    assert any("so that is one confirmation, not 3" in n for n in lc["notes"])
     a = h.run(h.engine.analyze(h.ctx, AnalysisKind.ADJUDICATE, judge="claude"))
     assert "that is ONE underlying source" in a.prompt_text and "MAJORITY IS NOT EVIDENCE" in a.prompt_text
     res = a.result

@@ -16,52 +16,56 @@ from typing import Any
 from rich.text import Text
 
 HELP = """\
-Type a prompt to send it to every active lane (each keeps its own context). Pasting several
-lines sends them as ONE prompt. After each round Cockpit compares the answers and asks what each
-AI should get with your next message; nothing is sent until you confirm.
-  /guide off|on               turn that after-round comparison + menu off or on
-  /judge [name]               show or set which AI compares the answers in this chat (Perplexity = copy-paste)
-  /compare off|on             turn the automatic AI comparison after each round off or on
-  /read                       open the reader page: this chat formatted like a chat app, in your browser
-  /reader off|on              read answers here in the terminal instead of on the reader page (or back)
-  /saved                      open the folder with your saved chats (a readable copy after every round)
-  /search <words>             find past prompts, answers and comparisons in every project and chat
-  /backup   /backup list      back up your history now / list backups (a daily backup also happens by itself)
-  /clear                      clean screen
-  /chat use <topic>           start or switch to a separate conversation (saved as <topic>.md)
-  /new <prompt>               fresh lane context (blast)
-  /only claude,gemini <p>     one-round subset (not persisted)     /except grok <p>
-  /lane claude <p>            one lane only
-  /paste perplexity           attach the answer you copied from Perplexity (one-click helper lane)
-  /mute grok   /unmute grok [--fresh]   /toggle gemini            persistent per chat
-  /stop gemini                (from another terminal while a round runs: `cockpit stop gemini`)
-  /retry [lane]   /rerun claude   /attempts claude
-  /compare [--full] [--analyze]   /adjudicate [--judge openai] [--reveal]   /synth
-  /iterate [instruction]      draft feedback -> review/edit -> send
-  /feedback list|show N|edit N|send N
-  /edit <round> <new prompt>  rerun from an earlier prompt on a new branch (old branch kept)
-  /branches   /branch use <name>   /rounds [--all]   /show [--round N]   /thread claude
-  /model claude <id>   /effort openai high   /status   /api   /doctor
-  /project use <name>  /chat use <name>  /chats  /projects  /export --dir out   /help  /quit
-Ctrl-C interrupts the running round (nothing partial is added to any lane)."""
+Type your question and press Enter: it goes to every AI that's on (each keeps its own conversation).
+Pasting several lines sends them as one message. After each round Cockpit compares the answers and asks
+what each AI should get next - nothing is sent until you confirm.
+
+Topics and history
+  /new <question>          start fresh with every AI (they forget this topic's earlier rounds)
+  /chat use <topic>        switch to (or start) a separate topic; each topic is its own conversation and file
+  /chats                   list topics          /rounds    list this topic's rounds    /show 3   show round 3
+  /search <words>          find past questions, answers and comparisons in every topic
+  /edit 3 <new question>   change an earlier question and continue from there (the original is kept)
+  /read                    open this topic in your browser       /saved     open the folder with your saved topics
+
+Choosing which AIs answer
+  /mute grok   /unmute grok          pause or resume an AI for this topic
+  /only claude,chatgpt <question>    ask just these AIs this once       /lane claude <question>   just one AI
+  /paste perplexity                  add Perplexity's answer you copied   (/paste perplexity --skip to give up on it)
+  /retry [ai]   /rerun claude        try again after an error / ask for a new answer (every answer is kept)
+
+Comparing
+  /compare                 compare this round's answers now
+  /compare auto off|on     turn the automatic comparison after each round off or on
+  /judge grok              which AI compares, in this topic   (/judge grok --default: in every topic)
+
+Settings and safety
+  /reader off|on           read answers here in the terminal, or on the reader page in your browser
+  /guide off|on            the after-round comparison and menu
+  /model claude <name>   /effort chatgpt high   /status   /doctor   /api
+  /backup   /backup list   /restore <file>      your history is also backed up once a day by itself
+  /clear   /help   /quit
+  To stop one AI while it's answering, open a second Terminal and type: cockpit stop grok
+Ctrl-C stops the round that's running (nothing half-finished is kept). At the prompt, Ctrl-C twice leaves Cockpit."""
 
 SHORTCUTS = {"new": "blast", "synth": "synthesize", "q": "quit", "exit": "quit", "pause": "mute", "resume": "unmute",
-             "session": "use"}
-NO_CHAT = {"doctor", "providers", "lanes", "projects", "project", "chats", "init", "api", "use", "chat", "search", "backup", "restore"}
+             "session": "use", "topics": "chats", "topic": "chat"}
 
 
 def _header(app: Any) -> Text:
     ctx = app.ctx()
     lin = app.engine.lineage(ctx)
     t = Text()
-    t.append(f"{ctx.project.name} / {ctx.chat.name}", style="bold")
-    t.append(f"   branch {ctx.branch.name}   round {lin[-1].seq if lin else 0}\n")
+    where = f"Topic: {ctx.chat.name}" + (f"  (project {ctx.project.name})" if ctx.project.name != "default" else "")
+    t.append(where, style="bold")
+    t.append(f"   · Round {lin[-1].seq if lin else 0}" + (f" · branch {ctx.branch.name}" if ctx.branch.name != "main" else "")
+             + "\n")
     for row in app.engine.overview(ctx):
         mark, style = ("[x]", "green") if row["enabled"] else ("[ ]", "dim")
         t.append(f"{mark} {row['name']}  ", style=style)
     if app.guide:
         t.append("\nAfter each round you choose what each AI gets next: 1 just your message · 2 plus the comparison"
-                 " · 3 plus comparison and every answer · 4 choose per AI · x fresh question.   /read  /saved  /help", style="dim")
+                 " · 3 plus comparison and every answer · 4 choose per AI · x back to the prompt.   /read  /saved  /help", style="dim")
     return t
 
 
@@ -107,8 +111,13 @@ def to_argv(line: str) -> list[str] | None:
     if cmd == "lane":
         provider, _, prompt = rest.strip().partition(" ")
         return ["lane", "prompt", provider, "--", prompt]
-    if cmd == "compare" and rest.strip() in ("on", "off"):
-        return ["auto-compare", rest.strip()]
+    if cmd == "compare":
+        words = rest.split()
+        if words[-1:] and words[-1] in ("on", "off") and words[:-1] in ([], ["auto"]):
+            return ["auto-compare", words[-1]]  # /compare auto off  (or the older /compare off)
+        if not words:
+            return ["adjudicate", "--reveal"]  # /compare: compare this round's answers now
+        return ["compare", *words]
     if cmd == "paste":
         return ["lane", "paste", *shlex.split(rest)]
     if cmd == "edit":  # /edit 3 [--context fresh] [--only a,b] new prompt...
@@ -137,6 +146,61 @@ def to_argv(line: str) -> list[str] | None:
     return [cmd, *_split(rest)]
 
 
+_LOCAL = {"/saved", "/reader", "/clear", "/guide"}
+
+
+def _local_command(app: Any, line: str) -> None:
+    """Commands that only change this window (they don't need the command parser)."""
+    con = app.renderer.console
+    word = line.split()[0]
+    if word == "/saved":
+        from .cli import saved_root
+
+        root = saved_root(app)
+        if root is None:
+            con.print("saving copies is turned off (autosave_dir in config.toml)", markup=False)
+        else:
+            root.mkdir(parents=True, exist_ok=True)
+            con.print(f"Your saved topics: {root}", markup=False)
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            if shutil.which(opener):
+                subprocess.run([opener, str(root)], check=False)
+    elif word == "/reader":
+        app.reader_on = not line.endswith("off")
+        app.store.set_meta("reader_on", "on" if app.reader_on else "off")
+        con.print("Answers are shown " + ("on the reader page in your browser" if app.reader_on else "here in the terminal")
+                  + " (remembered next time).", markup=False)
+    elif word == "/clear":
+        con.clear()
+    elif word == "/guide":
+        app.guide = not line.endswith("off")
+        app.store.set_meta("guide_on", "on" if app.guide else "off")
+        con.print(f"After-round comparison and menu: {'on' if app.guide else 'off'} (remembered next time).", markup=False)
+
+
+def run_slash(app: Any, parser: argparse.ArgumentParser, line: str) -> None:
+    """Run one /command typed somewhere other than the main prompt (e.g. in the after-round menu)."""
+    from .cli import dispatch
+
+    con = app.renderer.console
+    if line.split()[0] in _LOCAL:
+        _local_command(app, line)
+        return
+    if line in ("/help", "/?"):
+        con.print(HELP, markup=False)
+        return
+    argv = to_argv(line)
+    if argv is None or argv[0] in ("followup", "blast", "lane", "edit"):
+        con.print("Finish or leave this menu first (x), then send a new question.", markup=False)
+        return
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return
+    if getattr(args, "func", None) is not None:
+        dispatch(app, args)
+
+
 def run_shell(app: Any, parser: argparse.ArgumentParser) -> int:
     from .cli import dispatch, drain_input, next_step, read_block
     from .domain import CockpitError
@@ -152,7 +216,13 @@ def run_shell(app: Any, parser: argparse.ArgumentParser) -> int:
     except ImportError:
         readline, hist = None, None  # type: ignore[assignment]
 
+    from . import render
+
+    render.SHELL = True  # hints show /commands, not `cockpit ...`
     app.interactive = True
+    app.parser = parser
+    app.reader_on = app.store.get_meta("reader_on") != "off"  # remembered between sessions
+    app.guide = app.store.get_meta("guide_on") != "off"
     con = app.renderer.console
     con.print("[bold]LLM Cockpit[/]" + ("  [yellow](demo mode: fake lanes)[/]" if app.config.demo else "") + "   /help")
     app.remember()
@@ -180,30 +250,8 @@ def run_shell(app: Any, parser: argparse.ArgumentParser) -> int:
             con.print(f"'{line}' looks like a stray key, so nothing was sent. Type your whole message (or /help).",
                       markup=False)
             continue
-        if line.split()[0] == "/saved":
-            from .cli import saved_root
-
-            root = saved_root(app)
-            if root is None:
-                con.print("saving copies is turned off (autosave_dir in config.toml)", markup=False)
-            else:
-                root.mkdir(parents=True, exist_ok=True)
-                con.print(f"Your saved chats: {root}", markup=False)
-                opener = "open" if sys.platform == "darwin" else "xdg-open"
-                if shutil.which(opener):
-                    subprocess.run([opener, str(root)], check=False)
-            continue
-        if line.split()[0] == "/reader":
-            app.reader_on = not line.endswith("off")
-            con.print("answers are shown " + ("on the reader page in your browser" if app.reader_on else "here in the terminal"),
-                      markup=False)
-            continue
-        if line.split()[0] == "/clear":
-            con.clear()
-            continue
-        if line.split()[0] == "/guide":
-            app.guide = not line.endswith("off")
-            con.print(f"after-round comparison + menu: {'on' if app.guide else 'off'}", markup=False)
+        if line.startswith("/") and line.split()[0] in _LOCAL:
+            _local_command(app, line)
             continue
         if line in ("/help", "/?", "help"):
             con.print(HELP, markup=False)

@@ -1,6 +1,47 @@
 # Changelog
 
+To install one exact version instead of the newest, use the command under that version.
+
+## 0.6.2: plainer wording, Gemini, word-by-word comparison, docs
+**Plainer wording**
+- Plain words on screen: "Topic: X · Round 3", "Didn't answer this round", round headers without jargon.
+- Inside Cockpit, hints show the `/command` you'd type, not `cockpit ...`.
+- A new `/help` screen, grouped by what you want to do.
+
+**Comparing and judging**
+- `/compare` compares now; `/compare auto off|on` sets the automatic comparison.
+- `/judge grok --default` makes a judge the choice for every topic.
+- Gemini is left out of the judge choices while it's off.
+
+**Settings and the menu**
+- `/reader off` and `/guide off` are remembered next time.
+- Slash commands typed in the after-round menu (`/read`, `/saved`, `/mute` ...) run, then the menu comes back.
+
+**Gemini**
+- Gemini now uses Google's official Gemini CLI (`brew install gemini-cli`, "Sign in with Google") instead of Antigravity.
+- Its sign-in is read from its own settings, and an API-key setup is blocked.
+- An old settings file that named Antigravity switches automatically.
+- Still off by default, and not yet tried with a real Google sign-in.
+
+**Reader page**
+- Compare any two answers word by word: red only in the first, green only in the second.
+
+**First run and settings**
+- The first `cockpit` saves the settings file and shows which AIs are ready and how to fix the rest.
+- `cockpit status` shows the exact instruction every AI gets and the judge in use.
+- The settings template now lists every option (`web_search`, `billing_check`, `cli_path`, `keep_env`, `file_lock`, ...).
+
+**Docs and packaging**
+- README rewritten around the one-line `uv` install and daily use.
+- Engineering brief, architecture, review and status docs corrected.
+- Codex install hint now uses `brew install --cask codex`.
+- Packaging: version ceilings on dependencies, and project links.
+
+181 tests.
+
 ## 0.6.1: fixes from a full review
+Install exactly this version: `uv tool install --reinstall --python 3.12 "llm-cockpit @ https://github.com/szsz26/Multi-llm-system-prompt-interface-/archive/96fccba55245ee2cec54bb1aa78ab1b364bddd3c.zip"`
+
 **In the after-round menu**
 - Ctrl-C now returns you to the prompt instead of closing Cockpit.
 - Mistakes and errors stay on screen.
@@ -50,6 +91,8 @@
 - New tests drive the real shell through a pseudo-terminal.
 
 ## 0.6.0: safety, reliability, history
+Install exactly this version: `uv tool install --reinstall --python 3.12 "llm-cockpit @ https://github.com/szsz26/Multi-llm-system-prompt-interface-/archive/ade2e84345cac7324b8aaa754833abc955ade13a.zip"`
+
 - **ChatGPT (Codex) can no longer read your files.**
   - Codex's "read-only" mode still let it read any file on the computer (checked live). It now runs with a file lock: only its own empty folder and system files.
   - Its browser, computer-control, apps and plugin features are off.

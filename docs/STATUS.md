@@ -1,4 +1,4 @@
-# LLM Cockpit: feature status (v0.6.0)
+# LLM Cockpit: feature status (v0.6.2)
 
 How to read this:
 
@@ -10,7 +10,7 @@ How to read this:
 | **blocked** | waiting on something outside Cockpit |
 | **deferred** | planned for a later release |
 
-The test suite has 160 tests, collected and passing with `pytest`. It needs no network or accounts and costs nothing.
+The test suite has 181 tests, collected and passing with `pytest`. It needs no network or accounts and costs nothing, and each test runs in its own empty home folder.
 
 ## Roadmap phase 1: security, billing, reliability, history
 
@@ -34,6 +34,22 @@ The test suite has 160 tests, collected and passing with `pytest`. It needs no n
 | Error types from structured fields first, keywords second | partial | Codex and Grok read structured events; keyword fallback stays |
 | Encryption at rest | deferred | Files are private to your user account (0600 / 0700) |
 
+## New in 0.6.1 and 0.6.2
+
+| Feature | Status | Notes |
+|---|---|---|
+| Ctrl-C, typos and errors in the after-round menu return to the prompt; an unsent message is kept | mock-tested | Pseudo-terminal tests |
+| Topic names with spaces; `quit` without a slash; stray keys never sent | mock-tested | |
+| Stop ends the AI app and everything it started (process group) | mock-tested | Fake npm-style launcher with a child |
+| Perplexity can't get stuck waiting; `/paste perplexity --skip` | mock-tested | |
+| Claude: answers that used all search steps are kept; an API-key setup stops the run at once | mock-tested, live-tested | `apiKeySource` checked live as `none` |
+| ChatGPT file lock proven automatically once per Codex version, fail-closed | mock-tested | Live check on the Mac: `cockpit doctor --live` |
+| Word-by-word comparison of two answers on the reader page | mock-tested, browser-checked | |
+| Plain wording; `/compare`, `/compare auto off`; `/judge X --default`; remembered `/reader` and `/guide` | mock-tested | |
+| First-run welcome showing which AIs are ready | mock-tested | |
+| Safer restore; deleted topics leave search | mock-tested | |
+| Version tags on GitHub | blocked | This cloud session can push branches but not tags; each release's commit link is in the changelog |
+
 ## Comparison and judging
 
 | Feature | Status | Notes |
@@ -53,7 +69,7 @@ The test suite has 160 tests, collected and passing with `pytest`. It needs no n
 | ChatGPT (Codex CLI) | live-tested | ChatGPT plan; Codex is a coding agent, not the ChatGPT app |
 | Grok (Grok Build CLI) | live-tested | grok.com plan; it searches X on its own |
 | Perplexity | mock-tested | Copy and paste in your own browser; the site is never automated |
-| Gemini (`agy`) | unverified | Off by default; no readable sign-in status, so runs are blocked unless `billing_check = false` |
+| Gemini (Google's Gemini CLI) | unverified | Off by default. Flags and output checked against gemini-cli 0.74.1; its sign-in (Google account vs API key) is read from its settings file and API keys are blocked. Not yet tried with a real Google sign-in |
 | Same visible instruction to every AI (`chat_style`) | mock-tested | Gemini and Perplexity get it marked at the top of the message |
 
 ## Reading and saving

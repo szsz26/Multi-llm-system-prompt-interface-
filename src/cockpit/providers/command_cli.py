@@ -94,6 +94,23 @@ def parse_json_output(provider: str, text: str) -> list[AdapterEvent]:
     return out
 
 
+def gemini_sign_in(home: str | None = None) -> str | None:
+    """How Google's Gemini CLI is set to sign in, from its own settings file (~/.gemini/settings.json):
+    "oauth-personal" = your Google account; "gemini-api-key" / "vertex-ai" = paid API. None = not set up."""
+    import os
+
+    path = os.path.join(home or os.path.expanduser("~"), ".gemini", "settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    sec = data.get("security") if isinstance(data, dict) else None
+    auth = sec.get("auth") if isinstance(sec, dict) else None
+    method = (auth or {}).get("selectedType") if isinstance(auth, dict) else None
+    return method or data.get("selectedAuthType") if isinstance(data, dict) else None
+
+
 class CommandCLIAdapter(ProviderAdapter):
     transport = "command"
     capabilities = frozenset({"streaming", "stop", "subscription_auth"})
@@ -206,16 +223,31 @@ class CommandCLIAdapter(ProviderAdapter):
         report.installed = bool(binary)
         name = self.config.command[0]
         if not binary:
-            hint = {"agy": "install Google Antigravity CLI and sign in with your Google AI Pro/Ultra account"}.get(name, f"install `{name}`")
+            hint = {"gemini": "install Google's Gemini CLI (`brew install gemini-cli`, or `npm install -g @google/gemini-cli`), "
+                              "run `gemini` once and choose \"Sign in with Google\"",
+                    "agy": "install Google Antigravity CLI and sign in with your Google AI Pro/Ultra account"}.get(name, f"install `{name}`")
             report.remediation.append(hint)
             return report
         self._version = await cli_version(binary)
         report.notes.append(f"client: {self._version or 'unknown version'}")
         if not self.config.verified:
-            report.notes.append(f"UNVERIFIED preset for `{name}`: flags/output format come from public docs, not a tested run. "
+            report.notes.append(f"UNVERIFIED preset for `{name}`: not yet tested with a real sign-in. "
                                 "Run `cockpit doctor --live` before relying on this lane.")
-        report.notes.append("subscription vs API billing for this CLI cannot be detected automatically; "
-                            "make sure it is signed in with your subscription account, not an API key")
-        if live:
+        if name == "gemini":
+            method = gemini_sign_in()
+            if method == "oauth-personal":
+                report.authenticated = report.subscription_path = True
+                report.notes.append("auth: signed in with your Google account (your plan, not an API key)")
+            elif method in ("gemini-api-key", "vertex-ai", "gateway", "compute-default-credentials"):
+                report.authenticated, report.subscription_path = True, False
+                report.billing_warnings.append(f"Gemini CLI is set to {method}, which bills the API. Run `gemini`, "
+                                               "type /auth and choose \"Sign in with Google\".")
+            else:
+                report.authenticated = False
+                report.remediation.append("run `gemini` once and choose \"Sign in with Google\"")
+        else:
+            report.notes.append("subscription vs API billing for this CLI cannot be detected automatically; "
+                                "make sure it is signed in with your subscription account, not an API key")
+        if live and report.subscription_path is not False:
             await self.live_ping(report)
         return report

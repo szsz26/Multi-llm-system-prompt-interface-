@@ -1,75 +1,92 @@
 # LLM Cockpit
 
-One prompt, many independent model **lanes** (Claude, OpenAI, Gemini, Grok, Perplexity). It is subscription-first, keeps every lane's context isolated, makes disagreement legible instead of letting models drift into agreement, lets you edit old prompts as branches, and **never spends API money without your approval**.
+Ask Claude, ChatGPT, Grok, Perplexity (and optionally Gemini) the same question at once, using **your own subscriptions**. Each AI keeps its own separate conversation, Cockpit compares their answers for you, and you decide what each one sees next. It **never spends API money without your approval**.
 
 ```
-PROMPT → SELECT LANES → INDEPENDENT ANSWERS → ROUND → FREE LOCAL COMPARISON
-      → (optional blind judge) → EDITABLE FEEDBACK → YOU CHOOSE → NEXT ROUND
+YOUR QUESTION → EVERY AI ANSWERS ON ITS OWN → COMPARISON (who agrees, who differs, and why)
+      → YOU CHOOSE WHAT EACH AI GETS NEXT → NEXT ROUND
 ```
 
-- **Spec review and decisions:** [docs/REVIEW.md](docs/REVIEW.md)
-- **Internals:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **What's tested and what isn't:** [docs/STATUS.md](docs/STATUS.md)
+- **For engineers:** [docs/ENGINEERING_BRIEF.md](docs/ENGINEERING_BRIEF.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/REVIEW.md](docs/REVIEW.md)
 
-## Install (Mac)
+## Install on a Mac (about 20 minutes, once)
 
-**Required:** Python 3.11+ and git.
+Open the **Terminal** app (⌘ + Space, type Terminal, Enter). Paste each command and press Enter. None of them asks for your Mac password.
 
+1. **Install `uv`**, which installs Cockpit and the right Python for it:
+   ```bash
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   ```
+   Then **close Terminal and open it again**.
+2. **Install Cockpit:**
+   ```bash
+   uv tool install --python 3.12 "llm-cockpit @ https://github.com/szsz26/Multi-llm-system-prompt-interface-/archive/refs/heads/llm-cockpit.zip"
+   ```
+3. **Install each AI's official app**, only the ones you use, then sign in with your normal account. A browser page opens for each sign-in.
+
+   | AI | Install | Sign in |
+   |---|---|---|
+   | Claude | `curl -fsSL https://claude.ai/install.sh \| bash` | type `claude`, sign in, then `/exit` |
+   | ChatGPT | `brew install --cask codex`, or the download in "ChatGPT without Homebrew" below | `codex login` |
+   | Grok | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` |
+   | Perplexity | nothing: Cockpit opens Perplexity in your browser and you paste its answer back | be signed in at perplexity.ai |
+   | Gemini *(off by default)* | `brew install gemini-cli` | type `gemini`, choose **Sign in with Google** |
+
+   Close Terminal and open it again after installing, so it finds the new apps.
+4. **Start Cockpit:**
+   ```bash
+   cockpit
+   ```
+   The first time, it saves its settings and shows which AIs are ready and what to do about any that aren't. `cockpit doctor` shows the same check any time. Running `cockpit doctor --live` once also proves on your computer that ChatGPT's tool can't read your files; it uses a little of your allowance.
+
+**Update to the newest version** (your topics and history are kept, and a backup is made first):
 ```bash
-git clone <this repo> llm-cockpit && cd llm-cockpit
+uv tool install --reinstall --python 3.12 "llm-cockpit @ https://github.com/szsz26/Multi-llm-system-prompt-interface-/archive/refs/heads/llm-cockpit.zip"
 ```
+`cockpit --version` shows which version you have. To install one exact release instead of the newest, use that release's commit link listed in [CHANGELOG.md](CHANGELOG.md).
 
+**ChatGPT without Homebrew:** download OpenAI's Codex program directly:
 ```bash
-python3 -m venv .venv && . .venv/bin/activate && pip install -e ".[dev]"
+mkdir -p ~/.local/bin && A=$([ "$(uname -m)" = arm64 ] && echo aarch64 || echo x86_64) && curl -fsSL "https://github.com/openai/codex/releases/latest/download/codex-$A-apple-darwin.tar.gz" | tar xz -C ~/.local/bin && mv ~/.local/bin/codex-$A-apple-darwin ~/.local/bin/codex
 ```
 
-**Per lane, only what you use.** Each lane runs the vendor's official CLI, signed in with **your subscription**:
+**If `cockpit doctor` says an app is "missing" but you installed it**, tell Cockpit where it is. In the settings file (`cockpit status` shows where it is), under that AI's section, add for example `cli_path = "~/.grok/bin/grok"`.
 
-| Lane | Install | Sign in |
-|---|---|---|
-| Claude | Claude Code (official installer) | `claude`, then `/login` with your Claude plan |
-| OpenAI | `npm i -g @openai/codex` (needs Node.js) | `codex login` with ChatGPT |
-| Grok | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` (add `--device-auth` on a remote machine) |
-| Gemini *(off by default)* | Google Antigravity CLI (`agy`) | sign in with Google AI Pro/Ultra; `cockpit unmute gemini` per chat |
-| Perplexity | nothing to install: **one-click helper** | sign in to perplexity.ai in your own browser as usual |
+**Where your work is saved:** a private, non-syncing folder at `~/.local/share/cockpit/saved` (type `/saved` to open it). Backups are in `~/.local/share/cockpit/backups`.
 
-**Perplexity, the one-click helper.** Perplexity offers no sanctioned way for programs to use a Pro subscription, and its terms forbid automated use of the website. So Cockpit never automates it:
-1. Cockpit copies the round's exact question to your clipboard and opens Perplexity in your own browser.
-2. You press Enter there.
-3. When the other lanes finish, you copy Perplexity's answer and press Enter in Cockpit (or later: `cockpit lane paste perplexity`).
+**Windows (not yet tested):**
+1. Install uv in PowerShell with `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`.
+2. Run the same `uv tool install` command as above.
+3. Install each AI's Windows app from its own website.
 
-It then joins the round, comparisons, reviews and feedback like any other lane, with its own separate conversation. There's no API cost. To make it fully automatic instead, switch that lane to the paid API (`transport = "api"`) under a hard monthly cap.
+Everything should work, but pasting long text and stopping a running AI haven't been tried on Windows yet.
 
-**Web search is on for every automatic lane** (Claude, ChatGPT/Codex, Grok), using your subscriptions:
-- **Claude** gets only its web-search and page-reading tools, pre-approved and capped at 8 steps.
-- **Codex** runs with `--search`.
-- **Grok** gets its web-search and page-fetch tools.
-
-Each answer lists the searches that model ran, and any narration before the final answer ("I'll search for...") is trimmed (the raw output is kept). Turn search off for a lane with `web_search = false` in `config.toml`. Judges never search: they evaluate only the answers they're given.
-
-**Grok searches X on its own.** Grok runs server-side X/web searches even with tools off. Cockpit records every search it ran under the answer, so you can see when its evidence comes from X posts.
-
-Then:
-
-```bash
-cockpit init && cockpit doctor
-```
-
-`doctor` checks each lane:
-- whether the client is installed and signed in;
-- **whether it will bill your subscription or an API key**, for Claude and Codex;
-- which presets are unverified.
-
-`cockpit doctor --live` sends one tiny real prompt per lane, which uses a little allowance.
-
-> **Verified for real:** Claude (Claude Code), ChatGPT (Codex 0.167) and Grok (Grok Build 1.0.77), all with subscription sign-in. The Gemini preset is **unverified**: if `doctor --live` fails, adjust `command` / `output_format` for that lane in `config.toml`.
-
-**Try it with no accounts at all:**
-
+**Try it without any accounts** (practice AIs that give made-up answers):
 ```bash
 cockpit --demo
 ```
 
-## The v1 loop
+## How a round works
+
+**Perplexity, the one-click helper.** Perplexity has no approved way for programs to use a Pro subscription, and its terms forbid automating its website, so Cockpit never does:
+1. Cockpit copies the question to your clipboard and opens Perplexity in your own browser.
+2. You press Enter there.
+3. When the other AIs have finished, you copy Perplexity's answer and press Enter in Cockpit (or later: `/paste perplexity`; `/paste perplexity --skip` gives up on it).
+
+It then takes part like the others, with its own separate conversation, at no API cost.
+
+**Web search is on for every AI that can do it** (Claude, ChatGPT, Grok, Gemini), on your subscriptions:
+- Each answer lists the searches that AI ran.
+- "I'll search for..." narration before the answer is trimmed (the full output is kept).
+- To turn search off for one AI, set `web_search = false` in its settings.
+- The AI that does the comparing never searches; it only judges the answers it's given.
+
+**Grok searches X on its own**, even with its tools off. Every search it ran is listed under its answer, so you can see when its evidence comes from X posts.
+
+> **Tested for real:** Claude (Claude Code), ChatGPT (Codex 0.167) and Grok (Grok Build 1.0.77), all signed in with subscriptions. Gemini uses Google's official Gemini CLI, but hasn't yet been tried with a real Google sign-in.
+
+## Using it from scripts (every step as one command)
 
 ```bash
 cockpit project create iris
@@ -127,7 +144,9 @@ cockpit synthesize --judge claude
 
 Synthesis only runs when you ask for it.
 
-Interactive mode: run `cockpit`, then type prompts, or `/help` for slash commands (`/mute grok`, `/only claude,gemini ...`, `/iterate`, `/edit 3 ...`).
+## Everyday use: the interactive Cockpit
+
+Run `cockpit`, type your question and press Enter. `/help` lists everything, for example `/mute grok`, `/only claude,chatgpt ...`, `/edit 3 ...` and `/search ...`.
 
 **After every round (interactive mode)**, Cockpit compares the answers with a blind judge and shows you the result with names. Press Enter and you get a **clean screen**: a one-line recap per AI, where the chat is saved, and these options (also shown as a reminder at every prompt):
 
@@ -161,7 +180,12 @@ Safety: nothing an AI writes runs in the page itself. Artifacts run in sandboxed
 
 **Backups and search.** Cockpit backs up its whole history once a day (and before any upgrade) into a `backups` folder next to the database, checks each backup, and keeps the last 14. `cockpit backup` makes one now, `cockpit backup list` shows them, `cockpit restore <file>` brings one back (it saves the current state first). To also keep a copy somewhere else, such as a Google Drive or iCloud folder, set `backup_copy_to` in `config.toml`; it is off by default because chats can be confidential. `/search <words>` finds past prompts, answers and comparisons in every project and chat.
 
-**Choosing the judge.** `/judge grok` sets which AI compares the answers in this chat; after each round, `j` compares again with a different judge. Perplexity can judge too, by copy and paste: Cockpit copies the blind request and opens Perplexity, and you paste its reply back. `/compare off` turns the automatic comparison off (`/adjudicate` still runs one when you want it).
+**Choosing the judge.**
+- `/judge grok` sets which AI compares the answers in this topic; `/judge grok --default` makes that the choice for every topic.
+- After each round, `j` compares again with a different judge; `c` compares now.
+- Perplexity can judge too, by copy and paste: Cockpit copies the blind request and opens Perplexity, and you paste its reply back.
+- `/compare auto off` turns the automatic comparison off, and `/compare` still runs one when you want it.
+- The reader page can also compare any two answers word by word.
 
 ## Commands
 
@@ -174,11 +198,11 @@ Safety: nothing an AI writes runs in the page itself. Artifacts run in sandboxed
 | History | `rounds [--all]` · `show [--round N] [--input]` · `thread claude` · `branches` · `branch use NAME` · `edit N "..." [--only ...] [--context fresh]` |
 | Analysis | `compare [--full] [--analyze]` · `adjudicate [--judge X] [--attributed] [--reveal]` · `synthesize` · `show-analysis ID [--prompt]` |
 | Feedback | `iterate` · `feedback draft [--disclosure summary\|anonymized\|selected\|everything\|custom] [--include A,C]` · `feedback edit ID [--file F]` · `feedback send ID [--only ...] [--instruction ...]` · `feedback list\|show\|discard` |
-| Money | `api` (status) · `api enable --limit 20 [--until-disabled]` · `api disable` · `--allow-api` · `retry X --via api` |
-| Judge | `judge [name]` (per chat) · `auto-compare on\|off` · `judgment ID [--file F]` (paste a copy-and-paste judge's reply) |
+| Money | `api` (status) · `api enable --limit 20 [--until-disabled]` · `api disable` · `--allow-api` · `retry X --via-api` |
+| Judge | `judge [name] [--default]` · `auto-compare on\|off` · `judgment ID [--file F]` (paste a copy-and-paste judge's reply) |
 | Data | `status` · `search WORDS [--here]` · `backup [list]` · `restore FILE` · `read` · `export [--format md\|json] [-o file] [--dir out/]` · `delete-chat NAME --yes` |
 
-Global flags: `-P/--project`, `-c/--chat`, `--demo`, `--plain`, `--json`, `--raw`.
+Global flags: `-P/--project`, `-c/--chat`, `--demo`, `--plain`, `--json`, `--raw`, `--no-color`, `--home DIR`, `--config FILE`, `--version`.
 
 **Exit codes:**
 
@@ -197,7 +221,11 @@ Global flags: `-P/--project`, `-c/--chat`, `--demo`, `--plain`, `--json`, `--raw
 - **Attempts:** every attempt is kept, and a failed rerun never replaces a good answer.
 - **Judges** never enter any lane's history.
 - **No silent spending:** paid API use is off by default. It needs a hard monthly limit plus per-run approval (or `--until-disabled`). A subscription lane that hits its limit is marked `rate_limited` and **never** falls back to the API. Before a subscription lane (or judge) runs, Cockpit checks that its app is signed in with your plan and blocks the run if it is signed in with an API key or the status can't be read. It also removes API keys and redirect settings (`*_BASE_URL`, Bedrock/Vertex switches) for every vendor from each app's environment.
-- **Your files stay private:** Claude and Grok get web tools only. ChatGPT's tool (Codex) has a shell, so Cockpit runs it with a file lock: it can read only its own empty folder and system files, not your files (`cockpit doctor --live` proves it on your computer), with its browser, computer-control, apps and plugin features off.
+- **Your files stay private:**
+  - Claude and Grok get web tools only. Gemini runs in its read-only mode.
+  - ChatGPT's tool (Codex) has a shell, so Cockpit runs it with a file lock: it can read only its own empty folder and system files, never your files.
+  - The lock is proven automatically on your computer, once per Codex version, before ChatGPT is used. If the lock doesn't hold, or can't be confirmed, ChatGPT is blocked.
+  - Codex's browser, computer-control, apps and plugin features are switched off.
 - **Retries stay clean:** after a failed or stopped answer, Cockpit stops resuming that AI's own session and replays its own record, so nothing half-finished or duplicated carries over.
 - **No hidden prompts:** the only instruction sent is the visible `chat_style` line (identical for every lane, editable, `""` turns it off) plus any visible `system_prompt` you set. Every lane gets your prompt verbatim.
 
@@ -207,4 +235,21 @@ Global flags: `-P/--project`, `-c/--chat`, `--demo`, `--plain`, `--json`, `--raw
 pytest
 ```
 
-160 tests run on fake lanes and mocked HTTP, so they cost nothing. They cover isolation, round and branch integrity, mute vs. one-shot selection, stop/retry/rerun, judge isolation, blind labels, false consensus (the spec's §54 fixtures), feedback editing and disclosure, the API billing guard, every parser, CLI transports (via fake `claude`, `codex` and `grok` binaries), migrations, file permissions and secure deletion.
+181 tests run on practice AIs and mocked connections, so they cost nothing and need no accounts. Each test runs in its own empty home folder.
+
+They cover:
+- isolation, round and branch integrity, and muting versus one-round selection;
+- stop, retry and rerun, including stopping everything an AI's app started;
+- judge isolation, blind labels and false consensus (the spec's §54 fixtures);
+- feedback editing and disclosure, the API billing guard and the sign-in checks;
+- the Codex file lock, every parser, and CLI transports (fake `claude`, `codex`, `grok` and `gemini` apps);
+- backups, restore and search, the reader page, file permissions and secure deletion;
+- the interactive shell, driven like a person typing (Ctrl-C, typos, unsent messages, topic names with spaces).
+
+Developer setup:
+```bash
+git clone -b llm-cockpit https://github.com/szsz26/Multi-llm-system-prompt-interface-.git llm-cockpit && cd llm-cockpit
+```
+```bash
+python3 -m venv .venv && . .venv/bin/activate && pip install -e ".[dev]" && pytest
+```

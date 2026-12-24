@@ -1,4 +1,4 @@
-# LLM Cockpit: internals (v2)
+# LLM Cockpit: internals (schema v2, app v0.6.2)
 
 For the design review, transport table and decisions, see [REVIEW.md](REVIEW.md).
 
@@ -17,8 +17,10 @@ engine.py (Cockpit) ── navigation, lanes, targets, rounds, branches, attempt
    │        ▼
    │   store.py (SQLite v2 + migrations)
    ▼
-providers/  claude_cli · codex_cli · command_cli (generic) · anthropic · openai · gemini · openai_compat · fake
-            cli_common: argv-only subprocesses, env stripping, private workdirs, kill-on-cancel
+providers/  claude_cli · codex_cli · grok_cli · command_cli (generic; Gemini CLI preset) · manual (Perplexity copy-paste)
+            · anthropic · openai · gemini · openai_compat (paid APIs) · fake (demo/tests)
+            cli_common: argv-only subprocesses in their own process group, env stripping, private workdirs, stop = SIGTERM→SIGKILL
+other       reader.py (reader page + artifacts) · backup.py (snapshots/restore) · export.py · doctor.py · log.py · shell.py
 ```
 
 ## Lifecycle of a round
@@ -37,7 +39,7 @@ providers/  claude_cli · codex_cli · command_cli (generic) · anthropic · ope
    - **Log usage:** a `usage_events` row is written. Real cost is recorded only for API billing; subscription window status goes in its metadata.
    - **Commit:** `commit_exchange` appends the user and assistant messages under the parent and moves the lane head with a **compare-and-swap**. If another process moved the lane meanwhile, nothing is written and the run is marked `conflict`.
 6. **Failure.** The attempt keeps any partial output, and nothing enters the lane. If an earlier attempt of this run succeeded, it stays current.
-7. **After the round.** A local comparison prints, and the memory hook observes the round.
+7. **After the round.** A free local comparison prints, and the memory hook observes the round. In the interactive shell, `cli.next_step` then runs a blind AI comparison (once per set of answers, `/compare auto off` to disable), writes the reader page and the readable copy (`cli.autosave`), and asks what each AI gets next; `engine.send_next` sends that as one round with per-lane inputs.
 
 ## Branching algorithm
 
@@ -62,7 +64,7 @@ providers/  claude_cli · codex_cli · command_cli (generic) · anthropic · ope
 `billing.check()` returns a reason or nothing:
 - API off → blocked;
 - no limit set → blocked;
-- per-run mode without `--allow-api` / `--via api` → blocked;
+- per-run mode without `--allow-api` / `--via-api` → blocked;
 - no price known (and the provider doesn't report cost) → blocked;
 - limit reached, or the estimate would exceed the remainder → blocked.
 

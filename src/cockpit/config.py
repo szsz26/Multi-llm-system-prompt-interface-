@@ -86,7 +86,9 @@ BUILTIN_PROVIDERS: list[ProviderConfig] = [
     ),
     ProviderConfig(
         id="gemini", kind="gemini", display_name="Gemini", model="default", api_model="gemini-3.7-flash",
-        transport="command", command=["agy", "-p", "{prompt}"], prompt_via="arg", output_format="plain",
+        # Google's official Gemini CLI. The question goes on stdin (`-p ""` = headless; "plan" = read-only tools).
+        transport="command", command=["gemini", "-p", "", "-o", "json", "--approval-mode", "plan", "--skip-trust"],
+        model_args=["-m", "{model}"], prompt_via="stdin", output_format="json",
         api_key_env=["GEMINI_API_KEY", "GOOGLE_API_KEY"], aliases=["google"],
         strip_env=["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS",
                    "GOOGLE_CLOUD_PROJECT", "GOOGLE_GEMINI_BASE_URL"], verified=False,
@@ -257,6 +259,10 @@ def load_config(config_path: Path | None = None, *, demo: bool = False, home: Pa
         spec = dict(spec)
         if "reasoning" in spec:  # v1 name
             spec["effort"] = spec.pop("reasoning")
+        if pid == "gemini" and spec.get("command") == ["agy", "-p", "{prompt}"]:
+            # the Gemini preset written by older `cockpit init` (Antigravity); use Google's Gemini CLI instead
+            for k in ("command", "prompt_via", "output_format", "transport"):
+                spec.pop(k, None)
         unknown = set(spec) - _PROVIDER_FIELDS
         if unknown:
             raise CockpitError(f"{path}: [providers.{pid}] unknown keys: {', '.join(sorted(unknown))}")
@@ -347,25 +353,31 @@ mode = "per-run"             # "per-run": each API run needs --allow-api; "until
 # Web search is ON for every lane that supports it (Claude, ChatGPT/Codex, Grok).
 # Turn it off for one lane with `web_search = false` in that lane's section.
 
-[providers.claude]           # Claude Code CLI, signed in with your Claude subscription (`claude` then /login)
+# Settings every AI lane accepts (put them under that lane's [providers.x] section):
+#   web_search = false       # no web search for this AI
+#   billing_check = true     # before each run, confirm its app is signed in with your plan, not an API key.
+#                            # false only if you're sure (e.g. an app whose sign-in can't be read)
+#   cli_path = "~/.grok/bin/grok"   # where its app is, if `cockpit doctor` says "missing" but it is installed
+#   keep_env = ["SOME_VAR"]  # environment settings NOT to remove for this app (normally none)
+#   system_prompt = "..."    # a VISIBLE extra instruction for this AI only
+#   enabled_by_default = false   # start each topic with this AI paused
+
+[providers.claude]           # Claude Code app, signed in with your Claude plan (`claude`, then /login)
 transport = "claude-code"
 model = "claude-opus-5-5"
 # effort = "high"            # low | medium | high | xhigh | max
 
-[providers.openai]           # Codex CLI signed in with ChatGPT (`codex login`). Codex is a coding agent.
-transport = "codex"
+[providers.openai]           # ChatGPT through OpenAI's Codex app, signed in with ChatGPT (`codex login`).
+transport = "codex"          # Codex is a coding agent: same model family, not the ChatGPT app itself.
 model = "default"            # let Codex use its current default model (it records which one it used)
 # effort = "high"            # Codex model_reasoning_effort
+# file_lock = true           # Codex can read only its own empty folder, never your files (proven once per version)
 
-[providers.gemini]           # Antigravity CLI (`agy`), Google AI Pro/Ultra sign-in. UNVERIFIED preset. Off by default.
-enabled_by_default = false
-transport = "command"
-command = ["agy", "-p", "{prompt}"]
-prompt_via = "arg"
-output_format = "plain"
+[providers.gemini]           # Google's Gemini CLI (`brew install gemini-cli`), "Sign in with Google". Off by default:
+enabled_by_default = false   # turn it on for a topic with /unmute gemini. Not yet tested with a real sign-in.
 model = "default"
 
-[providers.grok]             # Grok Build CLI (`grok login`), SuperGrok / grok.com sign-in. Verified on grok 1.0.77.
+[providers.grok]             # Grok Build app (`grok login`), SuperGrok / grok.com sign-in. Verified on grok 1.0.77.
 transport = "grok"
 model = "default"            # let Grok use its current default model (it reports which one it used)
 # effort = "high"            # --reasoning-effort

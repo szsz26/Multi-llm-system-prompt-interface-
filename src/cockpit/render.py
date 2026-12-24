@@ -7,6 +7,7 @@ printed as soon as that lane finishes; progress on stderr), json (JSON lines).
 from __future__ import annotations
 
 import json
+import re
 import sys
 import textwrap
 import time
@@ -49,22 +50,33 @@ def handoff_instructions(name: str, info: dict) -> str:
     return f"{step}. Then copy {name}'s full answer."
 
 HINTS = {
-    "rate_limited": "subscription allowance exhausted: wait for reset · `cockpit mute {p}` · `cockpit retry {p}` later · "
-                    "`cockpit retry {p} --via api` (paid, needs approval)",
-    "needs_reauth": "sign in again with the provider's CLI (see `cockpit doctor`), then `cockpit retry {p}`",
-    "timeout": "`cockpit retry {p}`",
-    "failed": "`cockpit retry {p}`",
-    "waiting": "copy its answer, then `cockpit lane paste {p}` (reads your clipboard; or --file answer.md)",
+    "rate_limited": "your plan's limit for this AI is used up for now: wait for it to reset and `cockpit retry {p}`, "
+                    "or pause it with `cockpit mute {p}`. (A paid retry is possible with `cockpit retry {p} --via-api`, "
+                    "only with your approval.)",
+    "needs_reauth": "sign in to it again (`cockpit doctor` shows how), then `cockpit retry {p}`",
+    "timeout": "`cockpit retry {p}` tries again",
+    "failed": "`cockpit retry {p}` tries again",
+    "waiting": "copy its answer, then `cockpit lane paste {p}` (it reads your clipboard)",
 }
+
+SHELL = False  # set by the interactive shell: hints then show `/retry grok` instead of `cockpit retry grok`
+
+
+def shellify(text: str) -> str:
+    """Inside the interactive shell, commands are typed as /commands - so show them that way."""
+    if not SHELL or "`cockpit " not in text:
+        return text
+    text = re.sub(r"`cockpit lane paste ", "`/paste ", text)
+    return re.sub(r"`cockpit ", "`/", text)
 
 
 def hint_for(status: str, kind: str | None, provider: str) -> str | None:
     if kind == "not_installed":
-        return "install/sign in to this lane's CLI (`cockpit doctor` shows how), or mute it"
+        return shellify(f"its app isn't installed (`cockpit doctor` shows how), or pause it with `cockpit mute {provider}`")
     if kind == "not_configured":
-        return "configure this lane's credentials (`cockpit doctor`), or mute it"
+        return shellify("it isn't set up yet (`cockpit doctor` shows how), or pause it")
     h = HINTS.get(status)
-    return h.format(p=provider) if h else None
+    return shellify(h.format(p=provider)) if h else None
 
 
 def _fmt_ms(ms: int | None) -> str:
@@ -227,6 +239,7 @@ class Renderer:
         return p.display_name if p else pid
 
     def out(self, text: str = "", style: str | None = None) -> None:
+        text = shellify(text)
         if self.mode == "rich":
             self.console.print(Text(text, style=style or ""))
         elif self.mode == "plain":
@@ -311,11 +324,13 @@ class Renderer:
         self.print_round_summary(runs)
 
     def print_round_header(self, rnd: Round, branch: str | None = None) -> None:
-        line = f"Round {rnd.seq} · {rnd.kind}" + (f" · branch {branch}" if branch else "") + f" · {rnd.created_at[:19].replace('T', ' ')} UTC"
+        line = f"Round {rnd.seq} · {rnd.created_at[11:16]} UTC"
+        if branch and branch != "main":
+            line += f" · branch {branch}"
         if rnd.feedback_packet_id:
-            line += f" · feedback packet #{rnd.feedback_packet_id}"
+            line += " · you shared the comparison"
         if rnd.edited_from_round_id:
-            line += " · edited prompt"
+            line += " · from an edited earlier question"
         if self.mode == "rich":
             self.console.rule(f"[bold]{escape(line)}")
             self.console.print(Text(f"› {rnd.prompt}", style="bold"))

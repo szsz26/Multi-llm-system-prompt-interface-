@@ -135,3 +135,25 @@ def test_failed_recompare_keeps_the_comparison(tmp_path, monkeypatch):
     assert cli.compare_round(app, app.ctx(), rnd, judge="grok") is None
     kept = cli.current_analysis(app, rnd)
     assert kept is not None and kept.id == first.id and kept.status != "superseded"
+
+
+def test_reader_and_compare_settings_are_remembered(tmp_path):
+    t = Term(tmp_path / "home")
+    try:
+        t.read("›")
+        t.send("/reader off\n", "remembered next time")
+        t.send("/compare auto off\n", "comparison after each round: off")
+        t.send("/quit\n")
+        t.read(timeout=5)
+    finally:
+        t.close()
+    t = Term(tmp_path / "home")
+    try:
+        t.read("›")
+        t.send("What is 2+2?\n", "Press Enter for a clean screen", timeout=60)
+        t.send("\n", "choose 1, 2, 3, 4, j or x")
+        screen = t.text()
+        assert "Comparing the answers" not in screen and "c = compare now" in screen  # no automatic comparison
+        assert "answering: What is 2+2?" in screen  # full answers in the terminal: /reader off was remembered
+    finally:
+        t.close()

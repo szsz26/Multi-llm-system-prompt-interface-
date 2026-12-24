@@ -237,3 +237,28 @@ def test_doctor_reports_each_ai_plainly(cli):
     rows = json.loads(out.strip().splitlines()[-1])
     assert {r["provider"] for r in rows} >= {"claude", "openai", "grok", "perplexity"}
     assert all("ok" in r for r in rows)
+
+
+def test_old_settings_file_gets_googles_gemini_cli(tmp_path):
+    from cockpit.config import load_config
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[providers.gemini]\nenabled_by_default = false\ntransport = "command"\n'
+                   'command = ["agy", "-p", "{prompt}"]\nprompt_via = "arg"\noutput_format = "plain"\nmodel = "default"\n')
+    g = load_config(cfg, home=tmp_path).providers["gemini"]
+    assert g.command[0] == "gemini" and g.prompt_via == "stdin" and g.output_format == "json"
+    assert g.enabled_by_default is False  # the user's own choices are kept
+
+
+def test_first_run_writes_settings_and_says_which_ais_are_ready(tmp_path, capsys):
+    import argparse
+
+    from cockpit.cli import first_run, make_app
+
+    app = make_app(argparse.Namespace(home=str(tmp_path / "data"), config=str(tmp_path / "c.toml"), mode="plain"))
+    first_run(app)
+    out = capsys.readouterr().out
+    assert (tmp_path / "c.toml").exists() and "Welcome to LLM Cockpit" in out
+    assert "Gemini: off" in out and ("Claude" in out)
+    first_run(app)
+    assert "Welcome" not in capsys.readouterr().out  # only the first time

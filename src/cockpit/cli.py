@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from rich.markup import escape
+
 from . import __version__, billing, log
 from .config import CONFIG_TEMPLATE, CockpitConfig, load_config
 from .domain import AnalysisKind, CockpitError, Disclosure, RunStatus
@@ -43,6 +45,7 @@ class App:
     reader_shown: bool = False  # the browser was opened on it this session
     menu_shown_for: int | None = None  # round id whose "read the answers" pause was already shown
     judged: set = field(default_factory=set)  # (round id, answers) already sent to a judge this session
+    parser: Any = None  # the command parser, so the after-round menu can run /commands
 
     @property
     def project_name(self) -> str:
@@ -561,6 +564,12 @@ def cmd_status(app: App, args: argparse.Namespace) -> int:
     ctx = app.ctx()
     lin = app.engine.lineage(ctx)
     app.renderer.print_status(ctx, app.engine.overview(ctx), lin[-1] if lin else None, api_summary(app))
+    if app.renderer.mode != "json":
+        style = app.config.chat_style
+        app.renderer.out("Instruction every AI gets (chat_style in config.toml): "
+                         + (style if style else "none"), "dim")
+        app.renderer.out(f"Judge for this topic: {app.renderer.name(app.engine.judge_for(ctx))} · automatic comparison "
+                         f"{'on' if auto_compare(app) else 'off'}", "dim")
     return 0
 
 
@@ -926,6 +935,11 @@ def _next_step(app: App) -> None:
             app.judged.add(key)
             compare_round(app, ctx, rnd)
             continue
+        if choice.startswith("/") and app.parser is not None and choice.split()[0] not in ("/quit", "/exit", "/q"):
+            from .shell import run_slash
+
+            run_slash(app, app.parser, choice)  # e.g. /read, /saved, /judge, /mute: then back to this menu
+            continue
         if choice.startswith(("x", "q", "/")):
             r.out("OK - type your next message below (it continues each AI's conversation; /new starts fresh).", "dim")
             return
@@ -1096,7 +1110,12 @@ def cmd_judge(app: App, args: argparse.Namespace) -> int:
     ctx = app.ctx()
     if args.provider:
         pid = app.engine.set_judge(ctx, args.provider)
-        print(f"Judge for chat {ctx.chat.name}: {app.renderer.name(pid)}")
+        if args.default:
+            app.store.set_meta("default_judge", pid)
+            print(f"{app.renderer.name(pid)} now compares the answers in every topic (unless a topic picks another).")
+        else:
+            print(f"Judge for topic {ctx.chat.name}: {app.renderer.name(pid)}"
+                  f"   (add --default to use {app.renderer.name(pid)} for every topic)")
     else:
         print(f"Judge for chat {ctx.chat.name}: {app.renderer.name(app.engine.judge_for(ctx))} "
               f"(automatic comparison after each round: {'on' if auto_compare(app) else 'off'})")
@@ -1126,8 +1145,36 @@ def cmd_judgment(app: App, args: argparse.Namespace) -> int:
     return 0 if a.result else 1
 
 
+def first_run(app: App) -> None:
+    """No settings file yet: write the defaults and show, in one screen, which AIs are ready."""
+    from .doctor import gather_reports
+
+    path = app.config.config_path
+    if path.exists() or app.config.demo:
+        return
+    write_private(path, CONFIG_TEMPLATE)
+    r = app.renderer
+    r.out("Welcome to LLM Cockpit. Checking which AIs are ready on this computer (a few seconds)...", "bold")
+    try:
+        reports = asyncio.run(gather_reports(app.engine, app.config.provider_ids, False))
+    except Exception:  # noqa: BLE001 - the welcome check must never stop Cockpit from starting
+        return
+    for rep in reports:
+        name = r.name(rep.provider)
+        if not app.config.providers[rep.provider].enabled_by_default:
+            r.out(f"  - {name}: off (turn on with /unmute {rep.provider})", "dim")
+        elif rep.ok:
+            r.out(f"  ✓ {name}: ready")
+        else:
+            fix = (rep.remediation or rep.billing_warnings or ["see `cockpit doctor`"])[0]
+            r.out(f"  ✕ {name}: {fix}", "yellow")
+    r.out(f"Settings saved in {path}. Type /help for everything you can do.", "dim")
+
+
 def cmd_shell(app: App, args: argparse.Namespace) -> int:
     from .shell import run_shell
+
+    first_run(app)
 
     return run_shell(app, build_parser())
 
@@ -1300,6 +1347,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-open", action="store_true", help="write the page but do not open the browser")
     sp = add("judge", cmd_judge, "show or set which AI compares the answers in this chat")
     sp.add_argument("provider", nargs="?")
+    sp.add_argument("--default", action="store_true", help="also make it the judge for every topic")
     sp = add("auto-compare", cmd_compare_setting, "turn the automatic AI comparison after each round on or off")
     sp.add_argument("state", choices=("on", "off"))
     sp = add("judgment", cmd_judgment, "attach the reply you copied from a copy-and-paste judge (Perplexity)")
@@ -1376,7 +1424,9 @@ def dispatch(app: App, args: argparse.Namespace) -> int:
     try:
         return int(args.func(app, args) or 0)
     except CockpitError as e:
-        app.renderer.err.print(f"[red]error:[/] {e}")
+        from .render import shellify
+
+        app.renderer.err.print(f"[red]error:[/] {escape(shellify(str(e)))}")
         return 1
     except KeyboardInterrupt:
         app.renderer.err.print("[yellow]interrupted[/] (running lanes marked stopped; nothing partial was added to any lane)")
