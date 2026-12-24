@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.6.1: fixes from a full review
+**In the after-round menu**
+- Ctrl-C now returns you to the prompt instead of closing Cockpit.
+- Mistakes and errors stay on screen.
+- An unsent message is kept for reuse.
+- `j` keeps the current comparison until a new one succeeds.
+- The judge is never re-run just because you made a typo.
+- New: `c` compares now; under option 4, `0` skips an AI for the next round.
+
+**At the prompt**
+- Topic names with spaces work (`/chat use my topic`), and so do apostrophes in `/search`. `/show 3` works too.
+- `quit` and `exit` work without a slash.
+- A stray single key is never sent to every AI.
+- Ctrl-C asks before leaving.
+
+**Answers and comparisons**
+- A pasted Perplexity answer, `/retry` and `/rerun` refresh the saved page, and offer a new comparison when the answers changed.
+- Switching topic opens that topic's reader page.
+
+**Perplexity**
+- Asking Perplexity again before pasting no longer leaves it stuck as "waiting" forever.
+- `/paste perplexity --skip` gives up on an answer.
+- A wait on one branch no longer blocks another.
+
+**Stop**
+- Stop and timeouts end the AI tool and everything it started, such as npm's Codex launcher.
+
+**Claude**
+- An answer that used all its web-search steps is kept and marked as cut short.
+- If Claude reports it would bill an API key (e.g. a key in its settings file), the run stops at once.
+
+**ChatGPT (Codex)**
+- The file lock is now proven automatically, once per Codex version. ChatGPT is blocked if the lock is open, or not yet confirmed.
+- The check has a built-in control, so a reply that ran nothing can't pass.
+- Only feature switches that this Codex knows are used.
+
+**Other**
+- `doctor --live` no longer pings an app that isn't confirmed to be on your subscription.
+- Unexpected judge errors are recorded, not crashes.
+- Clearer errors: codes are matched as whole numbers, the end of the error output is kept, and output-format changes are named.
+- Deleted chats disappear from search.
+- Restore refuses while a round runs or when a backup is from a newer Cockpit, and reopens the database afterwards.
+- Perplexity API keys are removed from AI tools' environments, and leftover prompt files are cleaned up.
+
+**Tests**
+- 176 tests.
+- Every test runs in its own empty home folder.
+- New tests drive the real shell through a pseudo-terminal.
+
 ## 0.6.0: safety, reliability, history
 - **ChatGPT (Codex) can no longer read your files.**
   - Codex's "read-only" mode still let it read any file on the computer (checked live). It now runs with a file lock: only its own empty folder and system files.

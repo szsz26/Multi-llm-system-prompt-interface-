@@ -156,3 +156,32 @@ def test_judge_can_be_set_per_chat(harness):
     assert a.judge_provider == "openai"
     other = h.chat("other")
     assert h.engine.judge_for(other) == "claude"  # per chat
+
+
+def test_asking_perplexity_again_never_leaves_it_stuck(harness):
+    h = harness(providers=["claude", "openai", "perplexity"], manual_lanes=["perplexity"])
+    h.send("Q1", fresh=True)
+    h.run(h.engine.rerun(h.refresh(), ["perplexity"]))  # asked again before pasting the first answer
+    h.engine.submit_manual(h.refresh(), "perplexity", "Perplexity answer")
+    res = h.send("Q2")  # used to be skipped forever: "waiting for your answer to round 1"
+    assert pplx(res).status == RunStatus.WAITING
+    statuses = [a.status for a in h.store.attempts_for_run(h.store.run_for(h.engine.round(h.refresh(), 1).id, "perplexity").id)]
+    assert RunStatus.WAITING not in statuses
+
+
+def test_a_waiting_answer_can_be_skipped(harness):
+    h = harness(providers=["claude", "perplexity"], manual_lanes=["perplexity"])
+    h.send("Q1", fresh=True)
+    run = h.engine.skip_manual(h.refresh(), "perplexity")
+    assert run.status == RunStatus.STOPPED
+    assert pplx(h.send("Q2")).status == RunStatus.WAITING  # takes part again
+    with pytest.raises(CockpitError):
+        h.engine.skip_manual(h.refresh(), "claude")
+
+
+def test_waiting_on_one_branch_does_not_block_another(harness):
+    h = harness(providers=["claude", "perplexity"], manual_lanes=["perplexity"])
+    h.send("Q1", fresh=True, selection=__import__("cockpit.engine", fromlist=["Selection"]).Selection(only=["claude"]))
+    h.send("Q2")  # perplexity waits on the main branch
+    new_ctx, res = h.run(h.engine.edit(h.refresh(), 2, "Q2 edited", sink=h.sink))
+    assert pplx(res).status == RunStatus.WAITING  # the new branch asks it too, instead of skipping it

@@ -13,7 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,6 +41,8 @@ class App:
     reader_on: bool = True  # shell: read answers on the reader page in the browser (/reader off = in the terminal)
     reader_page: str | None = None  # the reader page for the current chat, once written
     reader_shown: bool = False  # the browser was opened on it this session
+    menu_shown_for: int | None = None  # round id whose "read the answers" pause was already shown
+    judged: set = field(default_factory=set)  # (round id, answers) already sent to a judge this session
 
     @property
     def project_name(self) -> str:
@@ -430,6 +432,11 @@ def cmd_lane(app: App, args: argparse.Namespace) -> int:
     if args.action == "paste":
         from .providers.manual import ManualIO
 
+        if getattr(args, "skip", False):
+            run = app.engine.skip_manual(app.ctx(), pid)
+            app.renderer.out(f"Skipped. {app.renderer.name(pid)} will take part again from the next round.", "dim")
+            autosave(app, app.ctx(), quiet=True)
+            return 0
         if args.file:
             text = Path(args.file).expanduser().read_text()
         elif args.prompt == ["-"] or (not sys.stdin.isatty() and not app.interactive):
@@ -440,6 +447,7 @@ def cmd_lane(app: App, args: argparse.Namespace) -> int:
                 raise CockpitError("no clipboard on this machine - use --file answer.md or pipe the answer on stdin")
         run = app.engine.submit_manual(app.ctx(), pid, text, round_seq=args.round)
         app.renderer.print_run(run)
+        autosave(app, app.ctx())
         return 0
     return _send(app, args, fresh=args.fresh, sel=Selection(only=[pid]))
 
@@ -745,11 +753,14 @@ def _gist(text: str | None, width: int = 110) -> str:
     return ""
 
 
-def clean_screen(app: App, ctx: Ctx, rnd: Any, analysis: Any) -> None:
-    """A clean screen to type into: a short recap, where it's saved, and the options."""
+def clean_screen(app: App, ctx: Ctx, rnd: Any, analysis: Any, clear: bool = True) -> None:
+    """A clean screen to type into: a short recap, where it's saved, and the options. With clear=False
+    (after a mistake or an error) the screen is kept, so the message above stays readable."""
     r = app.renderer
-    if r.mode == "rich":
+    if r.mode == "rich" and clear:
         r.console.clear()
+    elif not clear:
+        r.out("")
     where = "the full answers and comparison are on the reader page" if reading(app) and app.reader_shown \
         else "scroll up for the full answers and comparison"
     r.out(f"{ctx.chat.name} - round {rnd.seq} done  ({where})", "bold")
@@ -803,117 +814,169 @@ def collect_judgment(app: App, ctx: Ctx, analysis: Any) -> Any:
         return done
 
 
-def next_step(app: App) -> None:
-    """After a round: compare the answers, then YOU decide what each AI gets next. Nothing is sent
-    until you type your message and confirm, so rounds never run on by themselves."""
+def current_analysis(app: App, rnd: Any) -> Any:
+    done = [a for a in app.store.analyses_for_round(rnd.id)
+            if a.result and a.kind != "synthesis" and a.status != "superseded"]
+    return done[-1] if done else None
+
+
+def _covers(app: App, analysis: Any, rnd: Any) -> bool:
+    """True when the comparison includes every answer the round has now (a pasted or retried answer may be newer)."""
+    have = {v.get("run_id") for v in (analysis.label_map or {}).values()}
+    return {r.id for r in app.engine.completed_runs(rnd)} <= have
+
+
+def compare_round(app: App, ctx: Ctx, rnd: Any, judge: str | None = None) -> Any:
+    """Compare the round's answers. The comparison already shown is only replaced once a new one has
+    actually succeeded, so a failed or skipped re-compare never leaves you with nothing."""
     r = app.renderer
+    previous = current_analysis(app, rnd)
+    name = r.name(judge or app.engine.judge_for(ctx))
+    r.out(f"Comparing the answers (judge: {name}, who doesn't see which AI wrote what - Ctrl-C to skip)...", "dim")
+    new = None
+    try:
+        new = run_live(app, lambda sink: app.engine.analyze(ctx, AnalysisKind.ADJUDICATE, judge=judge,
+                                                             round_seq=rnd.seq, sink=sink))
+        if new.status == "waiting":
+            new = collect_judgment(app, ctx, new)
+    except CockpitError as e:
+        r.out(f"No new comparison: {e}", "yellow")
+    except KeyboardInterrupt:
+        drain_input()
+        r.out("Comparison skipped.", "yellow")
+    if new is not None and new.result:
+        if previous is not None and previous.id != new.id:
+            app.store.update_analysis(previous.id, raw_output=previous.raw_output, result=previous.result,
+                                      status="superseded")
+        if reading(app) and app.reader_shown:
+            r.out(f"Comparison: {_gist(str(new.result.get('summary', '')), 200) or 'done'}", "cyan")
+            r.out("The full comparison is the 'At a glance' box on the reader page.", "dim")
+        else:
+            r.print_analysis(new, rnd, reveal=True)
+        autosave(app, ctx, quiet=True)
+        return new
+    if new is not None and new.status == "unparsed":
+        r.out(f"{name}'s comparison came back in a form Cockpit couldn't read, so the earlier one is kept.", "yellow")
+    autosave(app, ctx, quiet=True)
+    return None
+
+
+def _ask(prompt: str) -> str:
+    return read_block(prompt).strip()
+
+
+def next_step(app: App) -> None:
+    """After a round: compare the answers, then YOU decide what each AI gets next. Nothing is sent until you
+    type your message and confirm, so rounds never run on by themselves. Ctrl-C anywhere here just brings
+    you back to the prompt."""
+    try:
+        _next_step(app)
+    except (KeyboardInterrupt, EOFError):
+        drain_input()
+        app.renderer.out("\nBack at the prompt. Nothing was sent.", "yellow")
+
+
+def _next_step(app: App) -> None:
+    r = app.renderer
+    clear = True  # clear the screen for the menu, except right after a mistake or an error
+    draft: str | None = None  # a message typed but not sent (answered "n", or sending failed)
     while True:
         ctx = app.ctx()
         lin = app.engine.lineage(ctx)
         if not lin:
             return
         rnd = lin[-1]
-        if len(app.engine.completed_runs(rnd)) < 2:
-            r.out("(Fewer than 2 answers this round, so there's nothing to compare. Type your next question below.)", "dim")
+        done = app.engine.completed_runs(rnd)
+        if len(done) < 2:
+            r.out("(Fewer than 2 answers this round, so there's nothing to compare. Type your next message below.)", "dim")
             return
-        done_before = [a for a in app.store.analyses_for_round(rnd.id)
-                       if a.result and a.kind != "synthesis" and a.status != "superseded"]
-        analysis = done_before[-1] if done_before else None
-        force = getattr(app, "_force_compare", False)
-        app._force_compare = False  # type: ignore[attr-defined]
-        if analysis is None and (auto_compare(app) or force):
-            judge = app.engine.judge_for(ctx)
-            r.out(f"Comparing the answers (judge: {r.name(judge)}, blind - Ctrl-C to skip; /judge to change)...", "dim")
-            try:
-                analysis = run_live(app, lambda sink: app.engine.analyze(ctx, AnalysisKind.ADJUDICATE, round_seq=rnd.seq,
-                                                                         sink=sink))
-                if analysis.status == "waiting":
-                    analysis = collect_judgment(app, ctx, analysis)
-                if analysis is None:
-                    pass
-                elif reading(app) and app.reader_shown and analysis.result:
-                    r.out(f"Comparison: {_gist(str(analysis.result.get('summary', '')), 200) or 'done'}", "cyan")
-                    r.out("The full comparison is the 'At a glance' box on the reader page.", "dim")
-                else:
-                    r.print_analysis(analysis, rnd, reveal=True)
-            except CockpitError as e:
-                r.out(f"no comparison this round: {e}", "yellow")
-            except KeyboardInterrupt:
-                drain_input()
-                r.out("comparison skipped", "yellow")
-            autosave(app, ctx, quiet=True)
-            if analysis is not None and not analysis.result:
-                analysis = None
-        if not getattr(app, "_menu_shown_for", None) == rnd.id:
-            app._menu_shown_for = rnd.id  # type: ignore[attr-defined]
-            try:
-                where = "in your browser" if reading(app) and app.reader_shown else "above"
-                if read_block(f"\nRead the answers {where}. Press Enter for a clean screen to type your next message "
-                              "(or x for a fresh question): ").strip().lower().startswith("x"):
-                    return
-            except (EOFError, KeyboardInterrupt):
+        analysis = current_analysis(app, rnd)
+        key = (rnd.id, frozenset(x.id for x in done))
+        stale = analysis is None or not _covers(app, analysis, rnd)
+        if stale and auto_compare(app) and key not in app.judged:
+            app.judged.add(key)  # judged once per set of answers: a typo in the menu never re-runs the judge
+            analysis = compare_round(app, ctx, rnd) or analysis
+        if app.menu_shown_for != rnd.id:
+            app.menu_shown_for = rnd.id
+            where = "in your browser" if reading(app) and app.reader_shown else "above"
+            if _ask(f"\nRead the answers {where}. Press Enter for a clean screen to type your next message "
+                    "(or x to go back to the prompt): ").lower().startswith("x"):
                 return
-        clean_screen(app, ctx, rnd, analysis)
-        lanes = [t.provider for t in app.engine.plan_targets(ctx.chat, Selection()) if t.included]
+        clean_screen(app, ctx, rnd, analysis, clear=clear)
+        clear = False
+        enabled = [t.provider for t in app.engine.plan_targets(ctx.chat, Selection()) if t.included]
         judge = app.engine.judge_for(ctx)
-        r.out(f"Judge: {r.name(judge)} · j = compare again with a different judge"
-              + ("" if auto_compare(app) else " · (automatic comparison is off: /compare on)"), "dim")
-        try:
-            choice = read_block("choose 1, 2, 3, 4, j or x: ").strip().lower() or "2"
-        except (EOFError, KeyboardInterrupt):
-            return
+        extra = "" if not stale or analysis is None else " · c = compare again (new answers since the last comparison)"
+        if analysis is None:
+            extra = " · c = compare now"
+        r.out(f"Judge: {r.name(judge)} · j = compare with a different judge{extra}", "dim")
+        choice = _ask("choose 1, 2, 3, 4, j or x: ").lower() or "2"
         if choice.startswith("j"):
-            names = ", ".join(r.name(p) for p in app.config.provider_ids)
-            pick = read_block(f"Which AI should judge this round? ({names}): ").strip()
+            choices = [p for p in app.config.provider_ids if app.engine.is_enabled(ctx.chat, p)]
+            pick = _ask(f"Which AI should compare this round? ({', '.join(r.name(p) for p in choices)}): ")
             if pick:
                 try:
-                    app.engine.set_judge(ctx, pick)
+                    pid = app.engine.set_judge(ctx, pick)
                 except CockpitError as e:
                     r.out(str(e), "yellow")
                     continue
-                for old in app.store.analyses_for_round(rnd.id):  # compare again with the new judge
-                    if old.kind != "synthesis" and old.status != "superseded":
-                        app.store.update_analysis(old.id, raw_output=old.raw_output, result=old.result, status="superseded")
-                app._menu_shown_for = None  # type: ignore[attr-defined]
-                app._force_compare = True  # type: ignore[attr-defined]
+                compare_round(app, ctx, rnd, judge=pid)
+            continue
+        if choice.startswith("c"):
+            app.judged.add(key)
+            compare_round(app, ctx, rnd)
             continue
         if choice.startswith(("x", "q", "/")):
-            r.out("OK - type a fresh question below (or /help).", "dim")
+            r.out("OK - type your next message below (it continues each AI's conversation; /new starts fresh).", "dim")
             return
+        skip: list[str] = []
         if choice == "4":
             share = {}
-            for pid in lanes:
-                c = read_block(f"  {r.name(pid)}: 1 just your message / 2 plus comparison / 3 plus comparison and answers "
-                               "[Enter = 2]: ").strip()
-                share[pid] = SHARE_CHOICES.get(c or "2", "review")
+            for pid in enabled:
+                c = _ask(f"  {r.name(pid)}: 1 just your message / 2 plus comparison / 3 plus comparison and answers / "
+                         "0 skip this AI [Enter = 2]: ")
+                if c == "0":
+                    skip.append(pid)
+                else:
+                    share[pid] = SHARE_CHOICES.get(c or "2", "review")
         elif choice in SHARE_CHOICES:
-            share = {pid: SHARE_CHOICES[choice] for pid in lanes}
+            share = {pid: SHARE_CHOICES[choice] for pid in enabled}
         else:
-            r.out("type 1, 2, 3, 4 or x", "yellow")
+            r.out(f"'{choice}' isn't one of the choices - type 1, 2, 3, 4, j or x.", "yellow")
+            continue
+        if not share:
+            r.out("You skipped every AI, so there is nothing to send.", "yellow")
             continue
         if analysis is None and any(v != "none" for v in share.values()):
-            r.out("there's no comparison to share this round, so each AI gets just your message", "yellow")
-            share = {pid: "none" for pid in lanes}
-        r.out("\nYour message - type or paste it. Press Enter on an empty line when you're done.\n"
-              "(Leave it empty and press Enter to just ask them to revise their answers.)", "bold")
-        try:
-            note = read_message("› ")
-        except (EOFError, KeyboardInterrupt):
-            return
-        for pid in lanes:
-            r.out(f"  {r.name(pid)} gets: {SHARE_TEXT[share.get(pid, 'none')]}")
-        if read_block("Send this round? [Y/n] ").strip().lower().startswith("n"):
+            r.out("There's no comparison to share this round, so each AI gets just your message.", "yellow")
+            share = {pid: "none" for pid in share}
+        r.out("\nYour message - type or paste it. Press Enter on an empty line when you're done.", "bold")
+        if draft:
+            r.out(f"(Press Enter right away to reuse your unsent message: \"{_gist(draft, 80)}\")", "dim")
+        else:
+            r.out("(Leave it empty and press Enter to just ask them to revise their answers.)", "dim")
+        note = read_message("› ") or draft or ""
+        for pid in share:
+            r.out(f"  {r.name(pid)} gets: {SHARE_TEXT[share[pid]]}")
+        for pid in skip:
+            r.out(f"  {r.name(pid)}: skipped this round")
+        if _ask("Send this round? [Y/n] ").lower().startswith("n"):
+            draft = note or draft
+            r.out("Not sent. Your message is kept - choose again, or x to go back to the prompt.", "yellow")
             continue
         try:
             rr = run_live(app, lambda sink: app.engine.send_next(
-                ctx, note or None, share, analysis_id=analysis.id if analysis else None, sink=sink))
+                ctx, note or None, share, analysis_id=analysis.id if analysis else None,
+                selection=Selection(exclude=skip) if skip else None, sink=sink))
         except CockpitError as e:
-            r.out(f"error: {e}", "red")
+            draft = note or draft
+            r.out(f"Not sent: {e}", "red")
             continue
         except KeyboardInterrupt:
             drain_input()
-            r.out("interrupted (nothing partial was added to any AI)", "yellow")
+            r.out("Stopped (nothing partial was added to any AI).", "yellow")
             return
+        draft, clear = None, True
         show_result(app, ctx, rr)
 
 
@@ -1000,6 +1063,11 @@ def cmd_restore(app: App, args: argparse.Namespace) -> int:
         print("nothing changed")
         return 1
     safety = restore(Path(args.file), app.store.db, app.config.db_path)
+    # reopen, so an older backup is brought up to date and nothing cached from before the restore is used
+    app.store.close()
+    app.store = Store(app.config.db_path)
+    app.engine = Cockpit(app.config, app.store)
+    app.reader_page, app.menu_shown_for, app.judged = None, None, set()
     print(f"Restored from {args.file}. The previous state was saved as {safety.path}")
     return 0
 
@@ -1154,6 +1222,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("prompt", nargs="*")
     sp.add_argument("-f", "--file")
     sp.add_argument("--fresh", action="store_true", help="start this lane fresh")
+    sp.add_argument("--skip", action="store_true", help="(paste) give up on the answer you haven't pasted")
     sp = add("edit", cmd_edit, "edit an earlier prompt and rerun from there on a NEW branch (old branch kept)",
              [sel, spend])
     sp.add_argument("round", type=int)
@@ -1252,6 +1321,22 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _clean_leftover_prompts(home: Path) -> None:
+    """Prompt files handed to a CLI are deleted after each run; if Cockpit was killed mid-run, remove the
+    leftovers (older than an hour, so another open Cockpit window's current file is never touched)."""
+    import time as _time
+
+    folder = home / "workspaces" / ".prompts"
+    if not folder.is_dir():
+        return
+    for f in folder.iterdir():
+        try:
+            if f.is_file() and _time.time() - f.stat().st_mtime > 3600:
+                f.unlink()
+        except OSError:
+            pass
+
+
 def make_app(args: argparse.Namespace) -> App:
     home = Path(args.home).expanduser() if getattr(args, "home", None) else None
     demo = bool(getattr(args, "demo", False) or os.environ.get("COCKPIT_DEMO"))
@@ -1262,6 +1347,7 @@ def make_app(args: argparse.Namespace) -> App:
                         no_color=getattr(args, "no_color", False) or bool(os.environ.get("NO_COLOR")))
     app = App(config, store, Cockpit(config, store), renderer,
               project_override=getattr(args, "project", None), chat_override=getattr(args, "chat", None))
+    _clean_leftover_prompts(config.home)
     if not demo and str(config.db_path) != ":memory:":
         from .backup import auto_backup
 

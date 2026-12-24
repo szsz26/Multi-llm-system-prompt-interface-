@@ -55,7 +55,7 @@ EventSink = Callable[[CockpitEvent], None]
 AdapterFactory = Callable[[ProviderConfig], ProviderAdapter]
 
 WEB_THREAD = "web-thread"  # marks a manual lane whose web conversation is in sync with Cockpit's history
-TRUNCATION_REASONS = {"max_tokens", "length", "MAX_TOKENS", "max_output_tokens"}
+TRUNCATION_REASONS = {"max_tokens", "length", "MAX_TOKENS", "max_output_tokens", "max_turns"}
 ERROR_STATUS = {ErrorKind.AUTH: RunStatus.NEEDS_REAUTH, ErrorKind.RATE_LIMIT: RunStatus.RATE_LIMITED,
                 ErrorKind.TIMEOUT: RunStatus.TIMEOUT}
 _NAME_RE = re.compile(r"^[\w][\w .:\-]{0,99}$")
@@ -412,6 +412,33 @@ class Cockpit:
         return (f"could not confirm that {name} will use your subscription ({detail}) - blocked. Run `cockpit doctor`; "
                 f"if you are sure, set billing_check = false under [providers.{cfg.id}] in config.toml")
 
+    async def _lock_block(self, adapter: ProviderAdapter, cfg: ProviderConfig) -> str | None:
+        """An agent with a shell (Codex) only runs once its file lock has been proven on this computer: once per
+        client version, remembered. Proven open -> blocked until the client is updated. Not proven -> blocked
+        this time and checked again next time. Nothing ever runs with the lock silently missing."""
+        key_fn = getattr(adapter, "lock_probe_key", None)
+        if key_fn is None:
+            return None
+        key = await key_fn()
+        if key is None:
+            return None
+        state = self.store.get_meta(key)
+        name = cfg.display_name
+        if state != "ok":
+            if state != "open":
+                ok, detail = await adapter.probe_file_lock()  # type: ignore[attr-defined]
+                if ok is True:
+                    self.store.set_meta(key, "ok")
+                    return None
+                if ok is None:
+                    return (f"{name} was not run: Cockpit could not yet confirm that its file lock works on this "
+                            f"computer ({detail}). It will check again next time; `cockpit doctor --live` checks now.")
+                self.store.set_meta(key, "open")
+            return (f"{name} is blocked: its file lock does not work with this version of Codex (it could read a "
+                    "test file in your home folder). Update Codex, then try again. To run it without the lock anyway, "
+                    f"set file_lock = false under [providers.{cfg.id}] in config.toml.")
+        return None
+
     def _api_block(self, pid: str, via_api: bool, model: str, messages: list[ChatMessage], allow_api: bool) -> str | None:
         if self.lane_config(pid, via_api).billing != Billing.API:
             return None
@@ -446,7 +473,7 @@ class Cockpit:
                 skip(pid, f"API: {block}")
                 continue
             adapter = self.adapter(pid)
-            if adapter.transport == "manual" and (w := self.store.waiting_run(ctx.chat.id, pid)):
+            if adapter.transport == "manual" and (w := self.store.waiting_run(ctx.chat.id, pid, ctx.branch.id)):
                 skip(pid, f"waiting for your answer to round {w[0].seq} (`cockpit lane paste {pid}`)")
                 continue
             h = input_hash(adapter.transport, model, effort, self.config.system_prompt_for(pid), messages)
@@ -650,6 +677,11 @@ class Cockpit:
             self._fail(plan, attempt.id, prev, t0, RunStatus.NEEDS_REAUTH, "billing_unverified", block, "", started=False)
             emit(EventType.RUN_ERROR, block, kind="billing_unverified", status=RunStatus.NEEDS_REAUTH.value)
             return
+        block = await self._lock_block(adapter, cfg)
+        if block:
+            self._fail(plan, attempt.id, prev, t0, RunStatus.FAILED, "file_lock", block, "", started=False)
+            emit(EventType.RUN_ERROR, block, kind="file_lock", status=RunStatus.FAILED.value)
+            return
 
         def on_delta(text: str) -> None:
             partial.append(text)
@@ -757,6 +789,10 @@ class Cockpit:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
         info = {"mode": mode, "url": h.url, "copied": h.copied, "opened": h.opened, "saved_to": str(saved) if saved else None}
+        for old in self.store.attempts_for_run(plan.run_id):  # asked again: only the newest request waits
+            if old.status == RunStatus.WAITING:
+                self.store.update_attempt(old.id, status=RunStatus.STOPPED, error_kind="replaced",
+                                          error_message="replaced by a newer copy-and-paste request", ended_at=now_iso())
         attempt = self.store.add_attempt(
             plan.run_id, plan.reason, status=RunStatus.WAITING, transport=adapter.transport,
             billing=adapter.config.billing.value, model_requested=plan.model, started_at=now_iso(),
@@ -767,6 +803,21 @@ class Cockpit:
         else:
             self.store.set_run_status(plan.run_id, RunStatus.COMPLETE)
         emit(EventType.RUN_WAITING, h.text if not (h.copied or saved) else "", attempt=attempt.n, **info)
+
+    def skip_manual(self, ctx: Ctx, pid: str) -> Run:
+        """Give up on a copy-and-paste answer you won't paste, so the lane can take part in the next round."""
+        w = self.store.waiting_run(ctx.chat.id, pid, ctx.branch.id)
+        if not w:
+            raise CockpitError(f"{self.config.providers[pid].display_name} is not waiting for an answer here")
+        rnd, run, att = w
+        self.store.update_attempt(att.id, status=RunStatus.STOPPED, error_kind="skipped",
+                                  error_message="you skipped pasting this answer", ended_at=now_iso())
+        good = [a for a in self.store.attempts_for_run(run.id) if a.status == RunStatus.COMPLETE]
+        if good:
+            self.store.set_run_status(run.id, RunStatus.COMPLETE, current_attempt_id=good[-1].id)
+        else:
+            self.store.set_run_status(run.id, RunStatus.STOPPED, current_attempt_id=att.id)
+        return self.store.get_run(run.id)
 
     def submit_manual(self, ctx: Ctx, pid: str, text: str, *, round_seq: int | None = None) -> Run:
         """Attach the answer you copied from the provider's app to the waiting round."""
@@ -781,7 +832,7 @@ class Cockpit:
                 raise CockpitError(f"{pid} is not waiting for an answer in round {round_seq}")
             att = atts[-1]
         else:
-            w = self.store.waiting_run(ctx.chat.id, pid)
+            w = self.store.waiting_run(ctx.chat.id, pid, ctx.branch.id)
             if not w:
                 raise CockpitError(f"{pid} is not waiting for an answer in this chat")
             rnd, run, att = w
@@ -945,7 +996,7 @@ class Cockpit:
         block = self._api_block(judge_pid, False, model, request.messages, allow_api)
         if block:
             raise CockpitError(f"judge {judge_pid} runs over the API: {block}")
-        block = await self._billing_block(adapter, cfg)
+        block = await self._billing_block(adapter, cfg) or await self._lock_block(adapter, cfg)
         if block:
             raise CockpitError(f"judge: {block}")
         label = f"judge:{judge_pid}"
@@ -956,8 +1007,11 @@ class Cockpit:
             col = await self._collect(
                 adapter, cfg, request, on_delta=lambda t: sink(CockpitEvent(EventType.JUDGE_DELTA, label, rnd.seq, t)),
                 on_retry=lambda e, n, d: sink(CockpitEvent(EventType.NOTICE, label, rnd.seq, f"retrying judge: {e.message}")))
-        except (ProviderError, TimeoutError) as e:
-            msg = e.message if isinstance(e, ProviderError) else f"judge timed out after {cfg.timeout:.0f}s"
+        except Exception as e:  # noqa: BLE001 - a judge failure is recorded, never a crash (Ctrl-C still stops it)
+            msg = (e.message if isinstance(e, ProviderError) else f"judge timed out after {cfg.timeout:.0f}s"
+                   if isinstance(e, TimeoutError) else f"the judge failed unexpectedly ({type(e).__name__}: {e})")
+            if not isinstance(e, (ProviderError, TimeoutError)):
+                log.event("judge_crashed", logging.ERROR, exc_info=True, judge=judge_pid)
             a = self.store.save_analysis(**base, status="error", error_message=msg,
                                          latency_ms=int((time.monotonic() - t0) * 1000))
             sink(CockpitEvent(EventType.JUDGE_COMPLETE, label, rnd.seq, msg, {"status": "error", "analysis_id": a.id}))

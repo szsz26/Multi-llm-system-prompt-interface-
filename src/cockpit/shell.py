@@ -70,6 +70,27 @@ def _last_round(app: Any) -> int:
     return lin[-1].seq if lin else 0
 
 
+def _answers_state(app: Any) -> tuple:
+    """Which answers the latest round has: changes after a new round, a pasted answer, a retry or a rerun."""
+    lin = app.engine.lineage(app.ctx())
+    if not lin:
+        return (0, frozenset())
+    return (lin[-1].id, frozenset(r.id for r in app.engine.completed_runs(lin[-1])))
+
+
+def _split(rest: str) -> list[str]:
+    """Shell-style words, but an apostrophe ("what's") or a stray quote never breaks the command."""
+    try:
+        return shlex.split(rest)
+    except ValueError:
+        return rest.split()
+
+
+# commands whose last argument is a name or words that may contain spaces
+_REST_IS_ONE = {"chat": 1, "project": 1, "use": 0, "delete-chat": 0}
+_QUIT_WORDS = {"quit", "exit", "/quit", "/exit", "/q", "bye"}
+
+
 def to_argv(line: str) -> list[str] | None:
     """Translate one shell line to CLI argv. None means quit."""
     if not line.startswith("/"):
@@ -90,14 +111,35 @@ def to_argv(line: str) -> list[str] | None:
         return ["auto-compare", rest.strip()]
     if cmd == "paste":
         return ["lane", "paste", *shlex.split(rest)]
-    if cmd == "edit":
-        seq, _, prompt = rest.strip().partition(" ")
-        return ["edit", seq, "--", prompt]
-    return [cmd, *shlex.split(rest)]
+    if cmd == "edit":  # /edit 3 [--context fresh] [--only a,b] new prompt...
+        words = rest.split(" ")
+        seq, opts = words[0], []
+        i = 1
+        while i + 1 < len(words) and words[i] in ("--context", "--only", "--exclude"):
+            opts += [words[i], words[i + 1]]
+            i += 2
+        return ["edit", seq, *opts, "--", " ".join(words[i:])]
+    if cmd == "search":
+        words = rest.split()
+        flags = [w for w in words if w in ("--here",)]
+        return ["search", *flags, "--", *[w for w in words if w not in flags]]
+    if cmd == "show" and rest.strip().isdigit():
+        return ["show", "--round", rest.strip()]
+    if cmd in _REST_IS_ONE:  # /chat use my research topic  ->  one name
+        n = _REST_IS_ONE[cmd]
+        rest, yes = rest.strip(), []
+        if rest.endswith(" --yes") or rest == "--yes":
+            rest, yes = rest[: -len("--yes")].strip(), ["--yes"]
+        parts = rest.split(" ", n) if n else [rest]
+        if n and len(parts) > n:
+            return [cmd, *parts[:n], parts[n].strip(), *yes] if parts[n].strip() else [cmd, *parts[:n], *yes]
+        return [cmd, *[p for p in parts if p], *yes]
+    return [cmd, *_split(rest)]
 
 
 def run_shell(app: Any, parser: argparse.ArgumentParser) -> int:
     from .cli import dispatch, drain_input, next_step, read_block
+    from .domain import CockpitError
 
     try:
         import readline
@@ -114,14 +156,29 @@ def run_shell(app: Any, parser: argparse.ArgumentParser) -> int:
     con = app.renderer.console
     con.print("[bold]LLM Cockpit[/]" + ("  [yellow](demo mode: fake lanes)[/]" if app.config.demo else "") + "   /help")
     app.remember()
+    interrupted = False
     while True:
         con.print(_header(app))
         try:
             line = read_block("› ").strip()  # a multi-line paste stays ONE prompt
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             con.print()
             break
+        except KeyboardInterrupt:
+            if interrupted:
+                con.print()
+                break
+            interrupted = True
+            con.print("\n(Press Ctrl-C again, or type /quit, to leave Cockpit.)", markup=False)
+            continue
+        interrupted = False
         if not line:
+            continue
+        if line.lower() in _QUIT_WORDS:
+            break
+        if not line.startswith("/") and len(line) < 2:
+            con.print(f"'{line}' looks like a stray key, so nothing was sent. Type your whole message (or /help).",
+                      markup=False)
             continue
         if line.split()[0] == "/saved":
             from .cli import saved_root
@@ -166,15 +223,22 @@ def run_shell(app: Any, parser: argparse.ArgumentParser) -> int:
             continue
         if getattr(args, "func", None) is None:
             continue
-        before = _last_round(app)
+        before = _answers_state(app)
+        topic = (app.project_name, app.chat_name)
         code = dispatch(app, args)
         if code == 130:
             drain_input()  # Ctrl-C: drop anything typed/pasted meanwhile so it can't start new rounds
-        elif app.guide and _last_round(app) > before and app.renderer.mode != "json":
-            next_step(app)  # compare, then you choose what each AI gets; nothing runs on its own
+        elif app.guide and app.renderer.mode != "json" and _answers_state(app) != before:
+            # a new round, or a pasted / retried / rerun answer: compare, then you choose what each AI gets
+            try:
+                next_step(app)
+            except CockpitError as e:
+                con.print(f"error: {e}", markup=False)
         # project/chat switches made inside the shell become the shell's context
         app.project_override = app.store.get_meta("current_project") or app.project_override
         app.chat_override = app.store.get_meta("current_chat") or app.chat_override
+        if (app.project_name, app.chat_name) != topic:  # new topic: its own reader page opens next time
+            app.reader_shown, app.reader_page, app.menu_shown_for = False, None, None
     if readline is not None and hist is not None:
         try:
             readline.write_history_file(hist)

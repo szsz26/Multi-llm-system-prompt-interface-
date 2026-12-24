@@ -42,7 +42,7 @@ from .base import (
     Usage,
     validate_model_name,
 )
-from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, which
+from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, unfinished, which
 
 NEUTRAL_SYSTEM_PROMPT = "You are a helpful assistant."
 
@@ -187,7 +187,7 @@ class GrokCLIAdapter(ProviderAdapter):
                 for ev in parser.feed_line(line):
                     yield ev
             if not parser.done:
-                raise classify_cli_error(self.provider_id, res.stderr or f"exit code {res.returncode}", "grok")
+                raise unfinished(self.provider_id, "grok", res, self._version)
         finally:
             Path(path).unlink(missing_ok=True)
 
@@ -227,6 +227,8 @@ class GrokCLIAdapter(ProviderAdapter):
             report.remediation.append("run `grok login` (or `grok login --device-auth`) with your SuperGrok account")
         else:
             report.notes.append(f"could not read sign-in state from `grok models` ({out[:80]!r})")
-        if live:
+        if live and report.subscription_path:  # never a live call that could bill an API key
             await self.live_ping(report)
+        elif live:
+            report.notes.append("live check skipped: not confirmed to be on your subscription")
         return report

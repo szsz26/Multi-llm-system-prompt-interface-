@@ -139,6 +139,16 @@ def restore(source_file: Path, live: sqlite3.Connection, db_path: Path) -> Snaps
         has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
         if not has_meta:
             raise CockpitError(f"{source_file.name} is not a Cockpit database; nothing was changed")
+        from .store import SCHEMA_VERSION
+
+        row = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        version = int(row[0]) if row and str(row[0]).isdigit() else 1
+        if version > SCHEMA_VERSION:
+            raise CockpitError(f"{source_file.name} was made by a newer Cockpit; update Cockpit first. Nothing was changed")
+        busy = live.execute("SELECT 1 FROM runs WHERE status IN ('running', 'queued') LIMIT 1").fetchone()
+        if busy:
+            raise CockpitError("a round is still running (here or in another Cockpit window); restore once it has "
+                               "finished. Nothing was changed")
         safety = snapshot(live, db_path, "pre-restore")
         con.backup(live)
     finally:

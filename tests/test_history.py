@@ -123,3 +123,50 @@ def test_saved_copies_move_out_of_documents_once(tmp_path, monkeypatch):
     make(tmp_path, monkeypatch)
     assert (docs / "later.md").exists()  # moved only once; never touched again
     assert [s.kind for s in backup.list_snapshots(app.config.db_path)] == ["auto"]  # daily backup on start
+
+
+def test_deleted_chat_disappears_from_search(harness):
+    h = harness(providers=["claude"])
+    h.send("Top secret merger plan", fresh=True)
+    assert h.store.search("merger")
+    h.store.delete_chat(h.ctx.chat.id)
+    assert h.store.search("merger") == []
+    assert not h.store.db.execute("SELECT 1 FROM search_fts WHERE body LIKE '%merger%'").fetchone()
+
+
+def test_restore_refuses_while_a_round_is_running_and_newer_backups(harness, tmp_path):
+    from cockpit.domain import RunStatus
+
+    h = harness(providers=["claude"])
+    h.send("q", fresh=True)
+    snap = backup.snapshot(h.store.db, h.store.path, "manual")
+    run = h.store.run_for(h.engine.round(h.refresh()).id, "claude")
+    h.store.set_run_status(run.id, RunStatus.RUNNING)
+    with pytest.raises(CockpitError, match="still running"):
+        backup.restore(snap.path, h.store.db, h.store.path)
+    h.store.set_run_status(run.id, RunStatus.COMPLETE)
+    newer = tmp_path / "newer.db"
+    con = sqlite3.connect(snap.path)
+    con.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+    con.commit()
+    con.close()
+    with pytest.raises(CockpitError, match="newer Cockpit"):
+        backup.restore(snap.path, h.store.db, h.store.path)
+
+
+def test_restore_command_reopens_the_database(tmp_path, monkeypatch):
+    from cockpit.cli import main
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    base = ["--demo", "--home", str(tmp_path / "data"), "--plain"]
+    assert main([*base, "blast", "first question"]) == 0
+    assert main([*base, "backup"]) == 0
+    from cockpit.backup import list_snapshots
+
+    snap = [s for s in list_snapshots(tmp_path / "data" / "demo.db") if s.kind == "manual"][-1]
+    assert main([*base, "blast", "second question"]) == 0
+    assert main([*base, "restore", str(snap.path), "--yes"]) == 0
+    from cockpit.store import Store
+
+    assert [r.prompt for r in Store(tmp_path / "data" / "demo.db").list_rounds(1)] == ["first question"]
+    assert main([*base, "backup", "list"]) == 0

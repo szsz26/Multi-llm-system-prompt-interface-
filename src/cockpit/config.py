@@ -94,7 +94,7 @@ BUILTIN_PROVIDERS: list[ProviderConfig] = [
     ),
     ProviderConfig(
         id="grok", kind="xai", display_name="Grok", model="default", api_model="grok-4.6",
-        transport="grok", api_key_env=["XAI_API_KEY"], aliases=["xai"], strip_env=["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY"],
+        transport="grok", api_key_env=["XAI_API_KEY"], aliases=["xai"], strip_env=["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY", "PERPLEXITY_API_KEY", "PPLX_API_KEY"],
     ),
     ProviderConfig(
         id="perplexity", kind="perplexity", display_name="Perplexity", model="default", api_model="sonar-pro",

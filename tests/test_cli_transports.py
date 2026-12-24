@@ -35,7 +35,22 @@ FAKE = textwrap.dedent(f"""\
     if name == "grok" and argv[:1] == ["models"]:
         print({{"plan": "You are logged in with grok.com.", "api": "Using API key from XAI_API_KEY", "out": "You are not authenticated."}}[auth])
         sys.exit(0)
+    if name == "codex" and argv[:2] == ["features", "list"]:
+        for f in ("apps", "plugins", "browser_use", "browser_use_external", "in_app_browser", "computer_use", "web_search"):
+            print(f + "  stable  true")
+        sys.exit(0)
     stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+    if name == "codex" and "cockpit-lock-check" in stdin:  # the file-lock probe: not a model call
+        import re as _re
+        shown = []
+        for path in _re.findall(r"cat (\\S+)", stdin):
+            inside = os.path.abspath(path).startswith(os.getcwd())
+            if (inside or os.environ.get("FAKE_LOCK_OPEN")) and os.path.exists(path) and not os.environ.get("FAKE_LOCK_SILENT"):
+                shown.append(open(path).read())
+        print(json.dumps({{"type": "thread.started", "thread_id": "probe"}}))
+        print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": " ".join(shown) or "I can't."}}}}))
+        print(json.dumps({{"type": "turn.completed", "usage": {{}}}}))
+        sys.exit(0)
     if "--prompt-file" in argv:
         stdin = open(argv[argv.index("--prompt-file") + 1]).read()
     env = {{k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "ANTHROPIC_BASE_URL",
@@ -307,3 +322,64 @@ def test_gemini_generic_cli_gets_the_same_visible_instruction(tmp_path, monkeypa
     prompt = json.loads((tmp_path / "agy.json").read_text())[1]
     assert prompt.startswith("[Instructions from Cockpit, sent the same to every AI]")
     assert DEFAULT_CHAT_STYLE in prompt and prompt.endswith("\n\nWhat is 2+2?")
+
+
+def test_stop_ends_the_launcher_and_everything_it_started(tmp_path):
+    """npm installs Codex as a small launcher that starts the real program: stopping must end both."""
+    from cockpit.providers.cli_common import CLIResult, run_cli
+
+    pidfile = tmp_path / "child.pid"
+    launcher = tmp_path / "launcher"
+    launcher.write_text(
+        f"#!{sys.executable}\nimport subprocess, sys, time\n"
+        f"child = subprocess.Popen([{sys.executable!r}, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+        "print('started', flush=True)\ntime.sleep(60)\n")
+    launcher.chmod(0o755)
+
+    async def go():
+        res = CLIResult()
+        async for line in run_cli("x", [str(launcher)], stdin_text=None, cwd=tmp_path / "w", env=dict(os.environ),
+                                  idle_timeout=30, result=res):
+            assert line.startswith("started")
+            break  # like a stop: the generator is closed while the CLI is still running
+
+    asyncio.run(go())
+    child = int(pidfile.read_text())
+    import time as _t
+
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        _t.sleep(0.1)
+    else:
+        os.kill(child, 9)
+        raise AssertionError("the program the launcher started was left running")
+
+
+def test_chatgpt_runs_only_once_its_file_lock_is_proven(env, monkeypatch):
+    engine, ctx, calls, home = env
+    only = Selection(only=["openai"])
+    monkeypatch.setenv("FAKE_LOCK_SILENT", "1")  # the check can't tell: not run this time, checked again next time
+    res = asyncio.run(engine.send(ctx, "q1", fresh=True, selection=only))
+    r = res.runs[[x.provider for x in res.runs].index("openai")]
+    assert r.status == RunStatus.FAILED and "could not yet confirm" in r.error_message and not calls("codex")
+    monkeypatch.delenv("FAKE_LOCK_SILENT")
+    res = asyncio.run(engine.send(ctx, "q2", fresh=True, selection=only))  # proven locked: runs, and it's remembered
+    assert [x for x in res.runs if x.provider == "openai"][0].status == RunStatus.COMPLETE
+    assert [v for k, v in engine.store.db.execute("SELECT key, value FROM meta WHERE key LIKE 'file_lock_ok:%'")] == ["ok"]
+
+
+def test_chatgpt_is_blocked_when_its_file_lock_is_open(env, monkeypatch):
+    engine, ctx, calls, home = env
+    monkeypatch.setenv("FAKE_LOCK_OPEN", "1")  # this Codex version reads the home-folder file
+    res = asyncio.run(engine.send(ctx, "q", fresh=True, selection=Selection(only=["openai"])))
+    r = [x for x in res.runs if x.provider == "openai"][0]
+    assert r.status == RunStatus.FAILED and "does not work with this version of Codex" in r.error_message
+    assert not calls("codex")  # the question was never sent
+    from cockpit.domain import AnalysisKind, CockpitError
+    asyncio.run(engine.send(ctx, "q2", fresh=True, selection=Selection(only=["claude", "grok"])))
+    with pytest.raises(CockpitError, match="file lock"):
+        asyncio.run(engine.analyze(engine.refresh(ctx), AnalysisKind.ADJUDICATE, judge="openai"))

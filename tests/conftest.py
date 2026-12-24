@@ -123,11 +123,24 @@ class Harness:
         return next(r for r in result.runs if r.provider == pid)
 
 
+VENDOR_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+               "CLAUDE_CODE_USE_VERTEX", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "XAI_API_KEY",
+               "GEMINI_API_KEY", "GOOGLE_API_KEY", "PERPLEXITY_API_KEY", "PPLX_API_KEY", "COCKPIT_HOME", "COCKPIT_DEMO")
+
+
 @pytest.fixture(autouse=True)
-def _instant_fakes(monkeypatch):
+def _instant_fakes(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("COCKPIT_FAKE_SPEED", "0")
     JUDGE_OVERRIDE.clear()
     FAKE_IO.reset()
+    # every test runs in its own empty home folder with no AI keys: nothing can touch real files or bill anything
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    for x in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.setenv(x, str(home / x.lower()))
+    for v in VENDOR_VARS:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("COCKPIT_NO_BROWSER", "1")
 
 
 @pytest.fixture

@@ -13,7 +13,10 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
+import errno
 import os
+import re
+import signal
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,22 +64,41 @@ def render_replay(messages: list[ChatMessage]) -> str:
     )
 
 
+def _has(low: str, *patterns: str) -> bool:
+    return any(re.search(p, low) for p in patterns)
+
+
 def classify_cli_error(provider: str, text: str, label: str = "CLI") -> ProviderError:
+    """Fallback when a CLI gives no structured error: read the message. Codes are matched as whole numbers
+    ("500", never the 500 inside "1500 tokens"), and sign-in errors need sign-in wording, not just "login"."""
     low = text.lower()
-    msg = f"{provider} ({label}): {text.strip()[:400]}"
-    if "no conversation found" in low or ("session" in low and "not found" in low):
+    msg = f"{provider} ({label}): {text.strip()[-400:]}"
+    if _has(low, r"no conversation found", r"\bsession\b[^.\n]{0,40}\bnot found\b", r"\bno (?:saved )?session\b") \
+            and "model" not in low:
         return ProviderError(ErrorKind.NATIVE_SESSION_LOST, msg)
-    if any(w in low for w in ("usage limit", "rate limit", "rate_limit", "quota", "too many requests", "429")):
+    if _has(low, r"usage limit", r"rate.?limit", r"\bquota\b", r"too many requests", r"\b429\b"):
         return ProviderError(ErrorKind.RATE_LIMIT, msg)
-    if any(w in low for w in ("not logged in", "login", "log in", "unauthorized", "401", "authenticat", "oauth", "api key", "expired")):
+    if _has(low, r"not logged in", r"\b(?:please |must )?log ?in (?:again|first|to)\b", r"login required", r"unauthori[sz]ed",
+            r"\b401\b", r"\bnot authenticated\b", r"authentication (?:failed|required|error)", r"invalid api key",
+            r"(?:token|credentials?|session|login) (?:has )?expired", r"\boauth\b.{0,30}(?:fail|expired|invalid)"):
         return ProviderError(ErrorKind.AUTH, msg)
-    if "model" in low and any(w in low for w in ("not found", "invalid", "not available", "not supported", "unknown")):
+    if "model" in low and _has(low, r"not found", r"\binvalid\b", r"not available", r"not supported", r"\bunknown\b"):
         return ProviderError(ErrorKind.MODEL_UNAVAILABLE, msg)
-    if any(w in low for w in ("overloaded", "529", "503", "502", "500", "internal server")):
+    if _has(low, r"overloaded", r"\b5(?:00|02|03|29)\b", r"internal server"):
         return ProviderError(ErrorKind.SERVER, msg, retryable=True)
-    if any(w in low for w in ("network", "connection", "timed out", "dns")):
+    if _has(low, r"\bnetwork\b", r"connection (?:reset|refused|error|closed|aborted)", r"timed out", r"\bdns\b",
+            r"name resolution"):
         return ProviderError(ErrorKind.NETWORK, msg, retryable=True)
     return ProviderError(ErrorKind.INTERNAL, msg)
+
+
+def unfinished(provider: str, label: str, res: "CLIResult", version: str | None, detail: str = "") -> ProviderError:
+    """The CLI ended without the 'finished' event Cockpit expects. A clean exit with nothing Cockpit understood means
+    its output format probably changed in an update - say so instead of a vague error."""
+    if res.returncode == 0 and not (detail or res.stderr).strip():
+        return ProviderError(ErrorKind.PROTOCOL, f"{provider}: {label} ({version or 'unknown version'}) finished but "
+                             "printed nothing Cockpit recognises - its output format may have changed. Update Cockpit.")
+    return classify_cli_error(provider, detail or res.stderr or f"exit code {res.returncode}", label)
 
 
 @dataclass
@@ -108,8 +130,13 @@ async def run_cli(
             cwd=str(cwd),
             env=env,
             limit=16 * 1024 * 1024,
+            # its own process group, so a stop also ends whatever it started (npm's launcher, agent commands)
+            start_new_session=os.name == "posix",
         )
     except OSError as e:
+        if getattr(e, "errno", None) == errno.E2BIG:
+            raise ProviderError(ErrorKind.BAD_REQUEST, f"{provider}: the conversation is too long to pass to "
+                                f"{Path(argv[0]).name} on its command line") from e
         raise ProviderError(ErrorKind.NOT_INSTALLED, f"{provider}: cannot start {argv[0]}: {e}") from e
 
     stderr_buf = bytearray()
@@ -117,8 +144,9 @@ async def run_cli(
     async def drain_stderr() -> None:
         assert proc.stderr is not None
         while chunk := await proc.stderr.read(4096):
-            if len(stderr_buf) < 20000:
-                stderr_buf.extend(chunk)
+            stderr_buf.extend(chunk)
+            if len(stderr_buf) > 40000:  # keep the END: that's where the real error usually is
+                del stderr_buf[: len(stderr_buf) - 20000]
 
     err_task = asyncio.create_task(drain_stderr())
     decoder = codecs.getincrementaldecoder("utf-8")("replace")  # never split a multi-byte char
@@ -126,9 +154,12 @@ async def run_cli(
         assert proc.stdout is not None
         if stdin_text is not None:
             assert proc.stdin is not None
-            proc.stdin.write(stdin_text.encode())
-            await proc.stdin.drain()
-            proc.stdin.close()
+            try:
+                proc.stdin.write(stdin_text.encode())
+                await proc.stdin.drain()
+                proc.stdin.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the CLI exited before reading its input; its output and exit code tell us why
         while True:
             try:
                 if read_chunks:
@@ -154,10 +185,27 @@ async def run_cli(
         result.stderr = redact(stderr_buf.decode("utf-8", "replace"))
     finally:
         if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
+            await stop_process(proc)
         err_task.cancel()
+
+
+async def stop_process(proc: asyncio.subprocess.Process, grace: float = 2.0) -> None:
+    """Stop a CLI and everything it started: polite stop to the whole group, then force after `grace` seconds."""
+    def signal_all(sig: int) -> None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            if os.name == "posix":
+                os.killpg(proc.pid, sig)
+            else:
+                proc.kill()
+
+    signal_all(signal.SIGTERM if os.name == "posix" else signal.SIGINT)
+    try:
+        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=grace)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    signal_all(signal.SIGKILL if os.name == "posix" else signal.SIGINT)  # anything left in the group
+    with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=grace)
 
 
 async def cli_version(binary: str, args: Sequence[str] = ("--version",)) -> str | None:

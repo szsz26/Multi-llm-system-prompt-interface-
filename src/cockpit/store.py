@@ -674,6 +674,9 @@ class Store:
             db.execute("DELETE FROM lane_heads WHERE branch_id IN (SELECT id FROM branches WHERE chat_id = ?)", (chat_id,))
             db.execute("DELETE FROM branches WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'search_fts'").fetchone():
+                db.execute("DELETE FROM search_fts WHERE chat_id = ?", (chat_id,))  # gone from search at once
+                db.execute("DELETE FROM meta WHERE key = 'search_fingerprint'")
         self._checkpoint()
 
     def delete_project(self, project_id: int) -> None:
@@ -1018,16 +1021,21 @@ class Store:
     def mark_stop_handled(self, stop_id: int) -> None:
         self.db.execute("UPDATE stop_requests SET handled_at = ? WHERE id = ?", (now_iso(), stop_id))
 
-    def waiting_run(self, chat_id: int, provider: str) -> tuple[Round, Run, Attempt] | None:
-        """Latest manual-lane attempt still waiting for the user's pasted answer."""
+    def waiting_run(self, chat_id: int, provider: str, branch_id: int | None = None) -> tuple[Round, Run, Attempt] | None:
+        """Latest manual-lane attempt still waiting for the user's pasted answer (on one branch, if given)."""
         row = self._one(
             """SELECT r.id AS round_id, ru.id AS run_id, a.id AS attempt_id FROM attempts a
                JOIN runs ru ON ru.id = a.run_id JOIN rounds r ON r.id = ru.round_id
-               WHERE r.chat_id = ? AND ru.provider = ? AND a.status = 'waiting' ORDER BY a.id DESC LIMIT 1""",
-            chat_id, provider)
+               WHERE r.chat_id = ? AND ru.provider = ? AND a.status = 'waiting'
+                 AND (? IS NULL OR r.branch_id = ?) ORDER BY a.id DESC LIMIT 1""",
+            chat_id, provider, branch_id, branch_id)
         if not row:
             return None
         return self.get_round_by_id(row["round_id"]), self.get_run(row["run_id"]), self.get_attempt(row["attempt_id"])
+
+    def any_running(self) -> bool:
+        """A round is still running in some chat (this process or another Cockpit window)."""
+        return bool(self.db.execute("SELECT 1 FROM runs WHERE status IN ('running', 'queued') LIMIT 1").fetchone())
 
     def running_runs(self, chat_id: int) -> list[tuple[Round, Run]]:
         rows = self.db.execute(

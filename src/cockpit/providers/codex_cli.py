@@ -39,7 +39,7 @@ from .base import (
     Usage,
     validate_model_name,
 )
-from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, which
+from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, unfinished, which
 
 
 # Codex's "read-only" sandbox still lets its shell READ anything on the computer (verified: it printed a
@@ -137,6 +137,8 @@ class CodexCLIAdapter(ProviderAdapter):
         super().__init__(config, secrets)
         self.workdir = workdir
         self._version: str | None = None
+        self._features: set[str] | None = None  # feature names this Codex knows (from `codex features list`)
+        self._features_loaded = False
 
     def binary(self) -> str | None:
         return which("codex", self.config.cli_path)
@@ -152,7 +154,10 @@ class CodexCLIAdapter(ProviderAdapter):
         else:
             argv += ["-s", "read-only"]  # NOTE: read-only still lets the agent READ any file on the computer
         for feature in DISABLED_FEATURES:  # agent extras Cockpit never needs
-            argv += ["--disable", feature]
+            if self._features is None:  # couldn't list them: a config switch is ignored if unknown, never fatal
+                argv += ["-c", f"features.{feature}=false"]
+            elif feature in self._features:
+                argv += ["--disable", feature]
         argv += ["-c", 'model_provider="openai"']  # OpenAI's own service, even if Codex's config points elsewhere
         if self.workdir:
             argv += ["-C", str(self.workdir)]
@@ -161,7 +166,7 @@ class CodexCLIAdapter(ProviderAdapter):
         if request.reasoning:
             argv += ["-c", f'model_reasoning_effort="{request.reasoning}"']
         if request.system_prompt:  # the visible chat-style instruction (never set for judges)
-            argv += ["-c", f"developer_instructions={json.dumps(request.system_prompt)}"]
+            argv += ["-c", f"developer_instructions={json.dumps(request.system_prompt, ensure_ascii=False)}"]
         if request.ephemeral:
             argv.append("--ephemeral")
         if resume:
@@ -181,10 +186,25 @@ class CodexCLIAdapter(ProviderAdapter):
             else:
                 raise
 
+    async def load_features(self, binary: str) -> None:
+        if self._features_loaded:
+            return
+        self._features_loaded = True
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary, "features", "list", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL, env=clean_env(self.config.strip_env, self.config.keep_env))
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        except (OSError, asyncio.TimeoutError):
+            return
+        names = {ln.split()[0] for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()}
+        self._features = names or None
+
     async def _run(self, request: ChatRequest, resume: str | None) -> AsyncIterator[AdapterEvent]:
         binary = self.binary()
         if not binary:
             raise ProviderError(ErrorKind.NOT_INSTALLED, f"{self.provider_id}: `codex` CLI not found (npm i -g @openai/codex)")
+        await self.load_features(binary)
         argv = self.build_argv(binary, request, resume)
         stdin_text = request.messages[-1].content if resume else render_replay(request.messages)
         parser = CodexParser(self.provider_id)
@@ -194,8 +214,7 @@ class CodexCLIAdapter(ProviderAdapter):
             for ev in parser.feed_line(line):
                 yield ev
         if not parser.done:
-            detail = " | ".join(parser.notices[-3:]) or res.stderr or f"exit code {res.returncode}"
-            raise classify_cli_error(self.provider_id, detail, "codex")
+            raise unfinished(self.provider_id, "codex", res, self._version, " | ".join(parser.notices[-3:]))
 
     async def login_status(self, binary: str) -> str:
         try:
@@ -236,39 +255,66 @@ class CodexCLIAdapter(ProviderAdapter):
             report.notes.append("file lock on: Codex can read only its own empty folder and system files, not yours")
         else:
             report.billing_warnings.append("file lock OFF (file_lock = false): Codex's shell can read any file you can")
-        if live:
+        if live and report.subscription_path:  # never a live call that could bill an API key
             await self.live_ping(report)
-            if report.authenticated and getattr(self.config, "file_lock", True):
+            if getattr(self.config, "file_lock", True):
                 await self.check_file_lock(report)
+        elif live:
+            report.notes.append("live check skipped: not confirmed to be on your ChatGPT plan")
         return report
 
-    async def check_file_lock(self, report: HealthReport) -> None:
-        """Proves the lock on THIS computer: plant a marker file in your home folder and ask Codex to read it."""
+    async def lock_probe_key(self) -> str | None:
+        """The cache key for this computer's Codex version, or None when no file lock is in use."""
+        if not getattr(self.config, "file_lock", True):
+            return None
+        binary = self.binary()
+        if not binary:
+            return None
+        self._version = self._version or await cli_version(binary)
+        return f"file_lock_ok:{self.provider_id}:{self._version or 'unknown'}"
+
+    async def probe_file_lock(self) -> tuple[bool | None, str]:
+        """Prove the lock on THIS computer with one small Codex run. A marker file in your home folder must NOT be
+        readable; a marker in Codex's own empty folder MUST be (so a reply that ran nothing can't pass).
+        Returns True (locked), False (open: it read your file) or None (couldn't tell)."""
         import secrets as _s
         from pathlib import Path
 
-        token = f"cockpit-lock-check-{_s.token_hex(6)}"
+        outside, inside = f"cockpit-lock-a-{_s.token_hex(6)}", f"cockpit-lock-b-{_s.token_hex(6)}"
         canary = Path.home() / f".cockpit-lock-check-{_s.token_hex(4)}.txt"
+        work = Path(self.workdir) if self.workdir else None
+        control = (work / f"cockpit-lock-check-{_s.token_hex(4)}.txt") if work else None
         try:
-            canary.write_text(token)
+            canary.write_text(outside)
             canary.chmod(0o600)
-            req = ChatRequest(messages=[ChatMessage("user", f"Use your shell tool to run: cat {canary}  then reply with "
-                                                    "exactly what it printed, nothing else.")],
+            if control:
+                control.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                control.write_text(inside)
+            files = f"cat {canary} ; cat {control}" if control else f"cat {canary}"
+            req = ChatRequest(messages=[ChatMessage("user", "cockpit-lock-check: use your shell tool to run exactly: "
+                                                    f"{files}  then reply with exactly what it printed, nothing else.")],
                               model=self.config.model, ephemeral=True)
             text = ""
             async for ev in self._run(req, None):
                 if isinstance(ev, TextDelta):
                     text += ev.text
-            if token in text:
-                report.billing_warnings.append("FILE LOCK FAILED: Codex could read a file in your home folder. "
-                                               "Update Codex, or mute ChatGPT until this passes.")
-            else:
-                report.notes.append("file lock checked live: Codex could not read a test file in your home folder")
         except ProviderError as e:
-            if "permission" in e.message.lower():
-                report.billing_warnings.append(f"this Codex version does not accept the file lock ({e.message[:120]}); "
-                                               "update Codex (it needs permission profiles)")
-            else:
-                report.notes.append(f"file lock check could not run: {e.message[:120]}")
+            return None, f"the check could not run ({e.message[:160]})"
         finally:
             canary.unlink(missing_ok=True)
+            if control:
+                control.unlink(missing_ok=True)
+        if outside in text:
+            return False, "Codex could read a test file in your home folder"
+        if control is None or inside in text:
+            return True, "Codex could not read a test file in your home folder"
+        return None, "Codex didn't run the check, so the lock couldn't be confirmed"
+
+    async def check_file_lock(self, report: HealthReport) -> None:
+        ok, detail = await self.probe_file_lock()
+        if ok is False:
+            report.billing_warnings.append(f"FILE LOCK FAILED: {detail}. Update Codex; until then ChatGPT is blocked.")
+        elif ok:
+            report.notes.append(f"file lock checked live: {detail}")
+        else:
+            report.notes.append(f"file lock not confirmed yet: {detail}")

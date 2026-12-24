@@ -32,7 +32,7 @@ from .base import (
     Usage,
     validate_model_name,
 )
-from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, which
+from .cli_common import CLIResult, classify_cli_error, clean_env, cli_version, render_replay, run_cli, unfinished, which
 
 NEUTRAL_SYSTEM_PROMPT = "You are a helpful assistant."
 
@@ -67,8 +67,14 @@ class ClaudeCLIParser:
             out.append(NativeSession(sid))
         t = d.get("type")
         if t == "system" and d.get("subtype") == "init":
+            source = d.get("apiKeySource")
+            if isinstance(source, str) and source.lower() not in ("none", ""):
+                # e.g. an apiKeyHelper or a key in Claude Code's own settings file: that bills the API, not the plan
+                raise ProviderError(ErrorKind.AUTH, f"{self.provider}: Claude Code is set to use an API key "
+                                    f"(from {source}), so this run would bill the API. Cockpit stopped it at once. "
+                                    "Remove that key from Claude Code's settings, or run `claude` and /login.")
             out.append(ResponseMeta(model=d.get("model"), extra={
-                "client_version": d.get("claude_code_version"), "api_key_source": d.get("apiKeySource"),
+                "client_version": d.get("claude_code_version"), "api_key_source": source,
             }))
         elif t == "stream_event":
             ev = d.get("event") or {}
@@ -104,7 +110,10 @@ class ClaudeCLIParser:
             if info.get("status") == "rejected":
                 raise ProviderError(ErrorKind.RATE_LIMIT, f"{self.provider}: subscription usage limit reached")
         elif t == "result":
-            if d.get("is_error") or (d.get("subtype") and d.get("subtype") != "success"):
+            hit_cap = d.get("subtype") == "error_max_turns"
+            if hit_cap and self.saw_text:
+                pass  # it used all its search steps: keep what it wrote, marked as cut short (below)
+            elif d.get("is_error") or (d.get("subtype") and d.get("subtype") != "success"):
                 raise classify_cli_error(self.provider, str(d.get("result") or d.get("subtype")), "claude CLI")
             if not self.saw_text and d.get("result"):
                 self.saw_text = True
@@ -119,7 +128,8 @@ class ClaudeCLIParser:
                 extra["searches"] = self.searches
             if self.answer_from:
                 extra["answer_from"] = self.answer_from
-            out.append(ResponseMeta(finish_reason=d.get("stop_reason") or "end_turn", extra=extra))
+            out.append(ResponseMeta(finish_reason="max_turns" if hit_cap else (d.get("stop_reason") or "end_turn"),
+                                    extra=extra))
             self.done = True
         return out
 
@@ -189,7 +199,7 @@ class ClaudeCodeCLIAdapter(ProviderAdapter):
                     self._version = ev.extra["client_version"]
                 yield ev
         if not parser.done:
-            raise classify_cli_error(self.provider_id, res.stderr or f"exit code {res.returncode}", "claude CLI")
+            raise unfinished(self.provider_id, "claude CLI", res, self._version)
 
     async def auth_status(self, binary: str) -> dict[str, Any] | None:
         import asyncio
@@ -236,6 +246,8 @@ class ClaudeCodeCLIAdapter(ProviderAdapter):
         if leaked:
             report.notes.append(f"{', '.join(leaked)} is set in your shell; Cockpit removes it from the Claude Code "
                                 "environment so the subscription is used")
-        if live:
+        if live and report.subscription_path:  # never a live call that could bill an API key
             await self.live_ping(report)
+        elif live:
+            report.notes.append("live check skipped: not confirmed to be on your subscription")
         return report

@@ -521,3 +521,25 @@ def test_grok_narration_before_tools_is_marked_and_cancel_is_failure():
     p2.feed_line('{"type":"text","data":"I will check."}')
     with pytest.raises(ProviderError, match="stopped before answering"):
         p2.feed_line('{"type":"end","stopReason":"cancelled","sessionId":"s"}')
+
+
+def test_claude_answer_kept_when_it_used_all_its_search_steps():
+    p = ClaudeCLIParser("claude")
+    lines = [
+        '{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5-5","apiKeySource":"none"}',
+        '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Partial but useful."}}}',
+        '{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s","usage":{}}',
+    ]
+    evs = [e for line in lines for e in p.feed_line(line)]
+    assert "".join(e.text for e in evs if isinstance(e, TextDelta)) == "Partial but useful."
+    assert [e.finish_reason for e in evs if isinstance(e, ResponseMeta) and e.finish_reason] == ["max_turns"]
+
+
+def test_claude_stops_at_once_if_it_would_bill_an_api_key():
+    from cockpit.providers.base import ErrorKind, ProviderError
+
+    p = ClaudeCLIParser("claude")
+    with pytest.raises(ProviderError) as e:
+        p.feed_line('{"type":"system","subtype":"init","session_id":"s","apiKeySource":"apiKeyHelper"}')
+    assert e.value.kind == ErrorKind.AUTH and "bill the API" in e.value.message
+    assert ClaudeCLIParser("claude").feed_line('{"type":"system","subtype":"init","apiKeySource":"none"}')

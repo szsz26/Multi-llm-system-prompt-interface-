@@ -228,3 +228,12 @@ def test_two_cockpit_windows_cannot_interleave_a_lane(tmp_path):
     assert sorted(r is None for r in results) == [False, True]  # one wins, the other is told it conflicted
     head = a.get_head(branch.id, "claude").head_message_id
     assert a.db.execute("SELECT COUNT(*) FROM messages WHERE role='assistant'").fetchone()[0] == 1 and head
+
+
+def test_doctor_reports_each_ai_plainly(cli):
+    code, out, err = cli("doctor")
+    assert "Claude" in out and "Perplexity" in out
+    code, out, err = cli("--json", "doctor")
+    rows = json.loads(out.strip().splitlines()[-1])
+    assert {r["provider"] for r in rows} >= {"claude", "openai", "grok", "perplexity"}
+    assert all("ok" in r for r in rows)
